@@ -1,9 +1,13 @@
 //! Search categories and result filters.
-//! Defines `SearchCategory`, `SearchResult` (placeholder for TASK-003 engine trait),
-//! `SearchFilters`, and `matches_filters()` for offline result filtering.
+//! Defines `SearchCategory`, `SearchFilters`, and `matches_filters()` for
+//! offline result filtering. `SearchResult` lives in `src/engines/base.rs`
+//! and is re-exported here.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+
+pub use crate::engines::base::SearchResult;
 
 /// Category of a search result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,17 +61,6 @@ impl FromStr for SearchCategory {
     }
 }
 
-/// Placeholder search result (used by categories in TASK-002; TASK-003 will
-/// replace this with the engine trait's shared `SearchResult`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchResult {
-    pub title: String,
-    pub url: String,
-    pub snippet: String,
-    pub category: SearchCategory,
-    pub engine: String,
-}
-
 /// Filters applied to search results.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SearchFilters {
@@ -97,18 +90,32 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-/// Freshness match — placeholder implementation (no date parsing in TASK-002).
-/// Accepts "วันนี้", "สัปดาห์นี้", "เดือนนี้", "ทั้งหมด"; returns true for all
-/// since result timestamps are not yet available (TASK-003 will add dates).
-fn matches_freshness(_freshness: &str) -> bool {
-    true
+/// Freshness match against a result's publication timestamp.
+/// Accepts "วันนี้" (last 24h), "สัปดาห์นี้" (last 7 days), "เดือนนี้"
+/// (last 30 days), "ทั้งหมด" (no limit). Unknown labels accept everything.
+/// Results without a timestamp pass leniently, because most engines omit
+/// dates and dropping them would empty the result set.
+fn matches_freshness(freshness: &str, published: Option<DateTime<Utc>>) -> bool {
+    let Some(published) = published else {
+        return true;
+    };
+    let max_age = match freshness.trim() {
+        "วันนี้" => chrono::Duration::hours(24),
+        "สัปดาห์นี้" => chrono::Duration::days(7),
+        "เดือนนี้" => chrono::Duration::days(30),
+        "ทั้งหมด" => return true,
+        _ => return true,
+    };
+    Utc::now() - published <= max_age
 }
 
 /// Test whether a search result matches the given filters.
 pub fn matches_filters(result: &SearchResult, filters: &SearchFilters) -> bool {
     // Category filter: result must be in the allowed set (if any).
+    // Results without a category are treated as Web.
     if let Some(cats) = &filters.categories {
-        if !cats.contains(&result.category) {
+        let category = result.category.unwrap_or(SearchCategory::Web);
+        if !cats.contains(&category) {
             return false;
         }
     }
@@ -139,9 +146,9 @@ pub fn matches_filters(result: &SearchResult, filters: &SearchFilters) -> bool {
         }
     }
 
-    // Freshness filter (placeholder: accepts all until dates exist).
+    // Freshness filter against the result's publication date.
     if let Some(freshness) = &filters.freshness {
-        if !matches_freshness(freshness) {
+        if !matches_freshness(freshness, result.published) {
             return false;
         }
     }
@@ -158,8 +165,24 @@ mod tests {
             title: "Rust Programming Language".to_string(),
             url: "https://www.rust-lang.org/learn".to_string(),
             snippet: "A language empowering everyone to build reliable software.".to_string(),
-            category: SearchCategory::Web,
             engine: "duckduckgo".to_string(),
+            rank: 1,
+            category: Some(SearchCategory::Web),
+            published: None,
+        }
+    }
+
+    fn result_published(age: chrono::TimeDelta) -> SearchResult {
+        SearchResult {
+            published: Some(Utc::now() - age),
+            ..sample_result()
+        }
+    }
+
+    fn freshness_filters(label: &str) -> SearchFilters {
+        SearchFilters {
+            freshness: Some(label.to_string()),
+            ..Default::default()
         }
     }
 
@@ -190,7 +213,7 @@ mod tests {
         };
         assert!(matches_filters(&result, &filters));
 
-        result.category = SearchCategory::News;
+        result.category = Some(SearchCategory::News);
         assert!(!matches_filters(&result, &filters));
     }
 
@@ -260,6 +283,69 @@ mod tests {
             assert!(
                 matches_filters(&result, &filters),
                 "freshness '{f}' should pass"
+            );
+        }
+    }
+
+    #[test]
+    fn test_matches_filters_category_none_treated_as_web() {
+        let mut result = sample_result();
+        result.category = None;
+        let filters = SearchFilters {
+            categories: Some(vec![SearchCategory::Web]),
+            ..Default::default()
+        };
+        assert!(matches_filters(&result, &filters));
+
+        let filters = SearchFilters {
+            categories: Some(vec![SearchCategory::News]),
+            ..Default::default()
+        };
+        assert!(!matches_filters(&result, &filters));
+    }
+
+    #[test]
+    fn test_freshness_today_keeps_recent_drops_old() {
+        let recent = result_published(chrono::Duration::hours(2));
+        assert!(matches_filters(&recent, &freshness_filters("วันนี้")));
+
+        let old = result_published(chrono::Duration::hours(30));
+        assert!(!matches_filters(&old, &freshness_filters("วันนี้")));
+    }
+
+    #[test]
+    fn test_freshness_week_keeps_recent_drops_old() {
+        let recent = result_published(chrono::Duration::days(3));
+        assert!(matches_filters(&recent, &freshness_filters("สัปดาห์นี้")));
+
+        let old = result_published(chrono::Duration::days(10));
+        assert!(!matches_filters(&old, &freshness_filters("สัปดาห์นี้")));
+    }
+
+    #[test]
+    fn test_freshness_month_keeps_recent_drops_old() {
+        let recent = result_published(chrono::Duration::days(20));
+        assert!(matches_filters(&recent, &freshness_filters("เดือนนี้")));
+
+        let old = result_published(chrono::Duration::days(40));
+        assert!(!matches_filters(&old, &freshness_filters("เดือนนี้")));
+    }
+
+    #[test]
+    fn test_freshness_all_and_unknown_accept_old_results() {
+        let old = result_published(chrono::Duration::days(365));
+        assert!(matches_filters(&old, &freshness_filters("ทั้งหมด")));
+        assert!(matches_filters(&old, &freshness_filters("ไม่รู้จัก")));
+    }
+
+    #[test]
+    fn test_freshness_without_date_passes_leniently() {
+        let result = sample_result();
+        for f in ["วันนี้", "สัปดาห์นี้", "เดือนนี้"]
+        {
+            assert!(
+                matches_filters(&result, &freshness_filters(f)),
+                "undated result should pass '{f}'"
             );
         }
     }

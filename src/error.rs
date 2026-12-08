@@ -43,12 +43,6 @@ pub enum AppError {
     ParseError(#[from] UrlParseError),
 }
 
-impl From<anyhow::Error> for AppError {
-    fn from(err: anyhow::Error) -> Self {
-        AppError::ConfigError(err.to_string())
-    }
-}
-
 impl From<reqwest::Error> for AppError {
     fn from(err: reqwest::Error) -> Self {
         AppError::FetchError(err.to_string())

@@ -2,7 +2,7 @@
 //! Loads configuration, initialises tracing (stderr only), serves stdio.
 
 use clap::Parser;
-use rush_search::config::AppConfig;
+use rush_search::config::{AppConfig, resolve_log_level};
 use rush_search::serve_stdio;
 use std::io;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -12,10 +12,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 struct Cli {
     #[arg(
         long,
-        default_value = "info",
-        help = "tracing log level (error, warn, info, debug, trace)"
+        help = "tracing log level (error, warn, info, debug, trace); overrides config/env when provided"
     )]
-    log_level: String,
+    log_level: Option<String>,
 }
 
 #[tokio::main]
@@ -31,11 +30,12 @@ async fn main() {
         }
     };
 
-    // Prefer config log level, fall back to CLI default, then "info".
-    let log_level = std::env::var("RUSH_SEARCH_LOG_LEVEL")
-        .ok()
-        .unwrap_or_else(|| cli.log_level.clone());
-    let filter = EnvFilter::try_new(&log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    // config.log_level is the source of truth (env / .env / defaults merged);
+    // an explicit CLI --log-level overrides it.
+    let log_level = resolve_log_level(&config.log_level, cli.log_level.as_deref());
+    let filter = EnvFilter::try_new(&log_level)
+        .or_else(|_| EnvFilter::try_new(&config.log_level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
 
     fmt()
         .with_writer(io::stderr)

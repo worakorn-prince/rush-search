@@ -241,6 +241,15 @@ fn split_comma(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Resolve the effective log level.
+///
+/// `config.log_level` is the source of truth: it already merges
+/// `RUSH_SEARCH_LOG_LEVEL` from the environment and `.env` with the default.
+/// A CLI override (when the user passed `--log-level`) wins over it.
+pub fn resolve_log_level(config_level: &str, cli_override: Option<&str>) -> String {
+    cli_override.unwrap_or(config_level).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +326,16 @@ mod tests {
         // `load()` should not panic even without a `.env` file; it falls back to defaults.
         let config = AppConfig::load().expect("load should succeed without .env");
         assert_eq!(config.log_level, "info");
+    }
+
+    #[test]
+    fn test_resolve_log_level_cli_overrides_config() {
+        assert_eq!(resolve_log_level("debug", Some("warn")), "warn");
+    }
+
+    #[test]
+    fn test_resolve_log_level_config_is_source_of_truth_without_cli() {
+        assert_eq!(resolve_log_level("debug", None), "debug");
+        assert_eq!(resolve_log_level("trace", Some("")), "");
     }
 }

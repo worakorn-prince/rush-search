@@ -1,0 +1,362 @@
+//! Plain HTTP fetching for search engines.
+//!
+//! `HttpFetcher` wraps a shared `reqwest::Client`, validates the response
+//! content type, decodes the body using the charset declared by the server
+//! (via `encoding_rs`) and truncates text to the configured character budget.
+
+use crate::config::AppConfig;
+use crate::error::AppError;
+use std::time::Duration;
+
+/// Content types that are safe to interpret as text.
+const TEXT_CONTENT_TYPES: [&str; 5] = [
+    "application/xhtml+xml",
+    "application/xml",
+    "application/json",
+    "application/rss+xml",
+    "application/atom+xml",
+];
+
+/// True when a response with this `Content-Type` may be decoded as text.
+/// A missing header is treated as text (lenient); binary types are rejected.
+fn is_text_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return true;
+    };
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("text/") {
+        return true;
+    }
+    if mime.is_empty() {
+        return true;
+    }
+    TEXT_CONTENT_TYPES.contains(&mime.as_str())
+}
+
+/// Extract the `charset=` label from a `Content-Type` header value.
+fn parse_charset(content_type: Option<&str>) -> Option<String> {
+    let ct = content_type?;
+    for part in ct.split(';').skip(1) {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("charset=") {
+            let label = value.trim().trim_matches('"');
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Decode response bytes to a `String`, honouring the declared charset.
+fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
+    if let Some(label) = parse_charset(content_type) {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (decoded, _, _) = encoding.decode(bytes);
+            return decoded.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Truncate a string to at most `max_chars` characters (not bytes).
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+/// Fetches HTML/text pages for the search engines.
+#[derive(Debug, Clone)]
+pub struct HttpFetcher {
+    client: reqwest::Client,
+    max_content_chars: usize,
+}
+
+impl HttpFetcher {
+    /// Build a fetcher from application configuration
+    /// (user agent, request timeout and `max_content_chars`).
+    pub fn from_config(config: &AppConfig) -> Result<Self, AppError> {
+        let client = reqwest::Client::builder()
+            .user_agent(config.network.user_agent.clone())
+            .timeout(Duration::from_secs(config.network.request_timeout_seconds))
+            .build()
+            .map_err(|e| AppError::ConfigError(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            client,
+            max_content_chars: config.safety.max_content_chars,
+        })
+    }
+
+    /// Build a fetcher from an existing client (shared session) and a limit.
+    pub fn new(client: reqwest::Client, max_content_chars: usize) -> Self {
+        Self {
+            client,
+            max_content_chars,
+        }
+    }
+
+    /// Fetch `url` as text.
+    ///
+    /// Rejects non-success statuses and non-text content types, decodes the
+    /// body according to the declared charset and truncates the result to
+    /// `max_content_chars` characters.
+    pub async fn fetch_text(&self, url: &str) -> Result<String, AppError> {
+        tracing::debug!(url, "fetch_text: requesting");
+        let response = self.client.get(url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        if !is_text_content_type(content_type.as_deref()) {
+            return Err(AppError::FetchError(format!(
+                "unsupported content-type {:?} for {url}",
+                content_type.as_deref().unwrap_or("(none)")
+            )));
+        }
+        let bytes = response.bytes().await?;
+        let text = decode_body(&bytes, content_type.as_deref());
+        let text = truncate_chars(&text, self.max_content_chars);
+        tracing::debug!(
+            url,
+            bytes = bytes.len(),
+            chars = text.chars().count(),
+            "fetch_text: done"
+        );
+        Ok(text)
+    }
+
+    /// Fetch `url` as raw bytes, refusing bodies larger than `max_bytes`.
+    /// Used by the cache layer in later tasks.
+    pub async fn fetch_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+        tracing::debug!(url, max_bytes, "fetch_bytes: requesting");
+        let response = self.client.get(url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
+        }
+        if let Some(length) = response.content_length() {
+            if length as usize > max_bytes {
+                return Err(AppError::FetchError(format!(
+                    "content too large: {length} bytes > {max_bytes} for {url}"
+                )));
+            }
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(AppError::FetchError(format!(
+                "content too large: {} bytes > {max_bytes} for {url}",
+                bytes.len()
+            )));
+        }
+        tracing::debug!(url, bytes = bytes.len(), "fetch_bytes: done");
+        Ok(bytes.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // ---------- pure helper tests ----------
+
+    #[test]
+    fn test_is_text_content_type() {
+        assert!(is_text_content_type(Some("text/html; charset=utf-8")));
+        assert!(is_text_content_type(Some("text/plain")));
+        assert!(is_text_content_type(Some("Application/JSON")));
+        assert!(is_text_content_type(Some("application/xhtml+xml")));
+        assert!(is_text_content_type(None));
+        assert!(!is_text_content_type(Some("application/octet-stream")));
+        assert!(!is_text_content_type(Some("image/png")));
+    }
+
+    #[test]
+    fn test_parse_charset() {
+        assert_eq!(
+            parse_charset(Some("text/html; charset=windows-874")),
+            Some("windows-874".to_string())
+        );
+        assert_eq!(
+            parse_charset(Some("text/html;charset=\"utf-8\"")),
+            Some("utf-8".to_string())
+        );
+        assert_eq!(parse_charset(Some("text/html")), None);
+        assert_eq!(parse_charset(None), None);
+    }
+
+    #[test]
+    fn test_decode_body_uses_declared_charset() {
+        let original = "สวัสดี rust";
+        let (bytes, _, _) = encoding_rs::WINDOWS_874.encode(original);
+        let decoded = decode_body(&bytes, Some("text/html; charset=windows-874"));
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn test_decode_body_defaults_to_utf8_lossy() {
+        let bytes = "กาก".as_bytes().to_vec();
+        assert_eq!(decode_body(&bytes, None), "กาก");
+        let invalid = vec![0xff, 0xfe];
+        let decoded = decode_body(&invalid, Some("text/html"));
+        assert!(!decoded.is_empty());
+    }
+
+    #[test]
+    fn test_truncate_chars_counts_chars_not_bytes() {
+        let thai = "กขคงจฉชซฌญ";
+        assert_eq!(truncate_chars(thai, 3), "กขค");
+        assert_eq!(truncate_chars("abcdef", 10), "abcdef");
+        assert_eq!(truncate_chars("", 5), "");
+    }
+
+    // ---------- HTTP tests against a local loopback server ----------
+
+    /// Serve one raw HTTP response on a random loopback port, return the URL.
+    fn spawn_one_shot_server(status_line: &str, headers: &[&str], body: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        // Own the data to move into the thread (fixes E0521)
+        let status_line = status_line.to_string();
+        let headers: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let mut response = format!("{status_line}\r\nConnection: close\r\n");
+                for header in &headers {
+                    response.push_str(header);
+                    response.push_str("\r\n");
+                }
+                response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/page")
+    }
+
+    fn test_fetcher(max_chars: usize) -> HttpFetcher {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client builds");
+        HttpFetcher::new(client, max_chars)
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_decodes_charset_and_truncates() {
+        let body = "สวัสดีชาวโลกhello".repeat(50);
+        let (encoded, _, _) = encoding_rs::WINDOWS_874.encode(&body);
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/html; charset=windows-874"],
+            &encoded,
+        );
+        let fetcher = test_fetcher(30);
+        let text = fetcher.fetch_text(&url).await.expect("fetch succeeds");
+        assert_eq!(text.chars().count(), 30);
+        assert!(text.starts_with("สวัสดี"));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_rejects_binary_content_type() {
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: application/octet-stream"],
+            b"\x00\x01\x02",
+        );
+        let result = test_fetcher(100).fetch_text(&url).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("content-type"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_reports_http_error_status() {
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 404 Not Found",
+            &["Content-Type: text/plain"],
+            b"nope",
+        );
+        let result = test_fetcher(100).fetch_text(&url).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("404"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_utf8_roundtrip() {
+        let body = "<html><body>การค้นหา rust ง่ายดาย</body></html>";
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/html; charset=utf-8"],
+            body.as_bytes(),
+        );
+        let text = test_fetcher(1000)
+            .fetch_text(&url)
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(text, body);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_bytes_within_limit() {
+        let body = b"binary-\x00\x01-bytes";
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: application/octet-stream"],
+            body,
+        );
+        let got = test_fetcher(100)
+            .fetch_bytes(&url, 1024)
+            .await
+            .expect("fetch bytes succeeds");
+        assert_eq!(got, body);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_bytes_rejects_oversized_body() {
+        let body = vec![7u8; 4096];
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: application/octet-stream"],
+            &body,
+        );
+        let result = test_fetcher(100).fetch_bytes(&url, 1024).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("too large"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_from_config_applies_limits() {
+        let config = AppConfig::default();
+        let fetcher = HttpFetcher::from_config(&config).expect("fetcher builds");
+        assert_eq!(fetcher.max_content_chars, config.safety.max_content_chars);
+    }
+}
