@@ -68,6 +68,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Per-engine plus global rate limiter (requests per minute).
+#[derive(Debug)]
 pub struct TokenBucket {
     global: Mutex<Bucket>,
     engines: Mutex<HashMap<String, Bucket>>,
