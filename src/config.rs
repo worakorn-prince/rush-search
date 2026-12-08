@@ -1,0 +1,321 @@
+//! Configuration layer for rush-search.
+//! Loads settings in priority order: environment variables (`RUSH_SEARCH_*`),
+//! then `.env` file (dotenvy), then hard-coded defaults.
+//! Uses `serde` for deserialization and `clap` for CLI overrides.
+
+use crate::error::AppError;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Browser configuration placeholder (not used in MVP yet).
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowserConfig {
+    pub headless: bool,
+    pub pool_size: u32,
+    pub timeout_seconds: u64,
+}
+
+/// Cache settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CacheConfig {
+    pub cache_dir: PathBuf,
+    pub cache_ttl_seconds: u64,
+    pub cache_max_size_mb: u64,
+}
+
+/// Engine settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnginesConfig {
+    pub default_engines: Vec<String>,
+    pub fallback_engines: Vec<String>,
+}
+
+/// Health settings (engine circuit breaker cooldown).
+#[derive(Debug, Clone, Deserialize)]
+pub struct HealthConfig {
+    pub engine_cooldown_seconds: u64,
+}
+
+/// Network settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkConfig {
+    pub request_timeout_seconds: u64,
+    pub user_agent: String,
+    pub max_concurrent_fetch: usize,
+    pub rate_limit_per_min: u32,
+}
+
+/// Safety settings (SSRF guard, content limits).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SafetyConfig {
+    pub allow_private_hosts: bool,
+    pub max_content_chars: usize,
+}
+
+/// Agent settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentConfig {
+    pub agent_backend: String,
+}
+
+/// Top-level application configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    pub log_level: String,
+    pub cache: CacheConfig,
+    pub engines: EnginesConfig,
+    pub health: HealthConfig,
+    pub network: NetworkConfig,
+    pub browser: BrowserConfig,
+    pub safety: SafetyConfig,
+    pub agent: AgentConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_string(),
+            cache: CacheConfig {
+                cache_dir: PathBuf::from(".rush-cache"),
+                cache_ttl_seconds: 3600,
+                cache_max_size_mb: 500,
+            },
+            engines: EnginesConfig {
+                default_engines: vec![
+                    "duckduckgo".to_string(),
+                    "bing".to_string(),
+                    "mojeek".to_string(),
+                ],
+                fallback_engines: vec!["mojeek".to_string()],
+            },
+            health: HealthConfig {
+                engine_cooldown_seconds: 300,
+            },
+            network: NetworkConfig {
+                request_timeout_seconds: 30,
+                user_agent: "rush-search/0.1.0".to_string(),
+                max_concurrent_fetch: 8,
+                rate_limit_per_min: 60,
+            },
+            browser: BrowserConfig {
+                headless: true,
+                pool_size: 2,
+                timeout_seconds: 60,
+            },
+            safety: SafetyConfig {
+                allow_private_hosts: false,
+                max_content_chars: 100_000,
+            },
+            agent: AgentConfig {
+                agent_backend: "off".to_string(),
+            },
+        }
+    }
+}
+
+impl AppConfig {
+    /// Load configuration from environment, `.env`, then defaults.
+    ///
+    /// Priority: `RUSH_SEARCH_*` env vars > `.env` file > defaults.
+    pub fn load() -> Result<Self, AppError> {
+        dotenvy::dotenv().ok();
+        Self::from_env()
+    }
+
+    /// Load configuration purely from environment variables and defaults.
+    pub fn from_env() -> Result<Self, AppError> {
+        Self::from_env_vars(std::env::vars())
+    }
+
+    /// Load configuration from an iterator of `(key, value)` pairs.
+    ///
+    /// Used by tests (and by `from_env`) so env parsing can be exercised
+    /// without mutating process-wide environment variables.
+    fn from_env_vars<I: Iterator<Item = (String, String)>>(vars: I) -> Result<Self, AppError> {
+        let env: HashMap<String, String> = vars.collect();
+        let get = |key: &str| env.get(key).cloned();
+
+        let mut config = AppConfig::default();
+
+        // --- log_level ---
+        if let Some(v) = get("RUSH_SEARCH_LOG_LEVEL") {
+            config.log_level = v;
+        }
+
+        // --- Cache ---
+        if let Some(v) = get("RUSH_SEARCH_CACHE_DIR") {
+            config.cache.cache_dir = PathBuf::from(v);
+        }
+        if let Some(v) = get("RUSH_SEARCH_CACHE_TTL_SECONDS") {
+            config.cache.cache_ttl_seconds = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_CACHE_TTL_SECONDS: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_CACHE_MAX_SIZE_MB") {
+            config.cache.cache_max_size_mb = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_CACHE_MAX_SIZE_MB: {e}"))
+            })?;
+        }
+
+        // --- Engines ---
+        if let Some(v) = get("RUSH_SEARCH_DEFAULT_ENGINES") {
+            config.engines.default_engines = split_comma(&v);
+        }
+        if let Some(v) = get("RUSH_SEARCH_FALLBACK_ENGINES") {
+            config.engines.fallback_engines = split_comma(&v);
+        }
+
+        // --- Health ---
+        if let Some(v) = get("RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS") {
+            config.health.engine_cooldown_seconds = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS: {e}"))
+            })?;
+        }
+
+        // --- Network ---
+        if let Some(v) = get("RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS") {
+            config.network.request_timeout_seconds = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_USER_AGENT") {
+            config.network.user_agent = v;
+        }
+        if let Some(v) = get("RUSH_SEARCH_MAX_CONCURRENT_FETCH") {
+            config.network.max_concurrent_fetch = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_CONCURRENT_FETCH: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_RATE_LIMIT_PER_MIN") {
+            config.network.rate_limit_per_min = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_RATE_LIMIT_PER_MIN: {e}"))
+            })?;
+        }
+
+        // --- Browser ---
+        if let Some(v) = get("RUSH_SEARCH_BROWSER_HEADLESS") {
+            config.browser.headless = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_BROWSER_HEADLESS: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_BROWSER_POOL_SIZE") {
+            config.browser.pool_size = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_BROWSER_POOL_SIZE: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS") {
+            config.browser.timeout_seconds = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS: {e}"))
+            })?;
+        }
+
+        // --- Safety ---
+        if let Some(v) = get("RUSH_SEARCH_ALLOW_PRIVATE_HOSTS") {
+            config.safety.allow_private_hosts = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_ALLOW_PRIVATE_HOSTS: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_MAX_CONTENT_CHARS") {
+            config.safety.max_content_chars = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_CONTENT_CHARS: {e}"))
+            })?;
+        }
+
+        // --- Agent ---
+        if let Some(v) = get("RUSH_SEARCH_AGENT_BACKEND") {
+            config.agent.agent_backend = v;
+        }
+
+        tracing::debug!(config = ?config, "loaded app configuration");
+        Ok(config)
+    }
+}
+
+/// Split a comma-separated env value into a trimmed, non-empty Vec<String>.
+fn split_comma(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_defaults_when_no_env() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.log_level, "info");
+        assert_eq!(config.cache.cache_ttl_seconds, 3600);
+        assert_eq!(config.cache.cache_max_size_mb, 500);
+        assert_eq!(
+            config.engines.default_engines,
+            vec!["duckduckgo", "bing", "mojeek"]
+        );
+        assert_eq!(config.health.engine_cooldown_seconds, 300);
+        assert_eq!(config.network.request_timeout_seconds, 30);
+        assert_eq!(config.network.user_agent, "rush-search/0.1.0");
+        assert_eq!(config.network.max_concurrent_fetch, 8);
+        assert_eq!(config.network.rate_limit_per_min, 60);
+        assert!(config.browser.headless);
+        assert_eq!(config.browser.pool_size, 2);
+        assert_eq!(config.browser.timeout_seconds, 60);
+        assert!(!config.safety.allow_private_hosts);
+        assert_eq!(config.safety.max_content_chars, 100_000);
+        assert_eq!(config.agent.agent_backend, "off");
+    }
+
+    #[test]
+    fn test_env_overrides_defaults() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[
+                ("RUSH_SEARCH_LOG_LEVEL", "debug"),
+                ("RUSH_SEARCH_CACHE_TTL_SECONDS", "7200"),
+                ("RUSH_SEARCH_DEFAULT_ENGINES", "bing, mojeek"),
+                ("RUSH_SEARCH_ALLOW_PRIVATE_HOSTS", "true"),
+                ("RUSH_SEARCH_AGENT_BACKEND", "api"),
+            ])
+            .into_iter(),
+        )
+        .expect("env overrides should load");
+        assert_eq!(config.log_level, "debug");
+        assert_eq!(config.cache.cache_ttl_seconds, 7200);
+        assert_eq!(config.engines.default_engines, vec!["bing", "mojeek"]);
+        assert!(config.safety.allow_private_hosts);
+        assert_eq!(config.agent.agent_backend, "api");
+        // untouched defaults remain
+        assert_eq!(config.network.request_timeout_seconds, 30);
+    }
+
+    #[test]
+    fn test_invalid_numeric_env_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_CACHE_TTL_SECONDS", "not-a-number")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_CACHE_TTL_SECONDS"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_load_calls_dotenv() {
+        // `load()` should not panic even without a `.env` file; it falls back to defaults.
+        let config = AppConfig::load().expect("load should succeed without .env");
+        assert_eq!(config.log_level, "info");
+    }
+}

@@ -1,0 +1,21 @@
+# Compiled output
+/target/
+
+# MCP agent runtime (gitignored per architecture §7)
+.agent/
+
+# Environment
+.env
+
+# SQLite cache files
+*.db
+*.db-wal
+*.db-shm
+
+# Windows / IDE
+*.pdb
+.vscode/
+.idea/
+
+# Evidence / scratch
+evidence/
