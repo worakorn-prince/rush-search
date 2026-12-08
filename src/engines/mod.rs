@@ -5,12 +5,20 @@
 //! per-engine outcomes so one failing engine never fails the whole search.
 
 pub mod base;
+pub mod bing;
+pub mod duckduckgo;
+pub mod mojeek;
 
 pub use base::{Engine, SearchResult, normalize_url};
+pub use bing::BingEngine;
+pub use duckduckgo::DuckDuckGoEngine;
+pub use mojeek::MojeekEngine;
 
 use crate::categories::SearchFilters;
 use crate::error::AppError;
+use crate::httpfetch::HttpFetcher;
 use futures::future::join_all;
+use reqwest::Client;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -26,14 +34,21 @@ impl Default for EngineRegistry {
 }
 
 impl EngineRegistry {
-    /// The default engine pool.
-    ///
-    /// Empty for now — the concrete DuckDuckGo/Bing/Mojeek engines are
-    /// registered in TASK-004.
+    /// The default engine pool with DuckDuckGo, Bing, and Mojeek.
     pub fn default_pool() -> Self {
-        Self {
-            engines: Vec::new(),
-        }
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("reqwest client builds");
+        let fetcher = Arc::new(HttpFetcher::new(client, 100_000));
+
+        let engines: Vec<Arc<dyn Engine>> = vec![
+            Arc::new(DuckDuckGoEngine::new(Arc::clone(&fetcher))),
+            Arc::new(BingEngine::new(Arc::clone(&fetcher))),
+            Arc::new(MojeekEngine::new(Arc::clone(&fetcher))),
+        ];
+
+        Self { engines }
     }
 
     /// Register an engine at the end of the pool.
@@ -54,6 +69,11 @@ impl EngineRegistry {
     /// Number of registered engines.
     pub fn len(&self) -> usize {
         self.engines.len()
+    }
+
+    /// Iterate over all registered engines.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Engine>> {
+        self.engines.iter()
     }
 
     /// True when no engine is registered.
@@ -100,6 +120,17 @@ impl EngineRegistry {
         });
 
         join_all(futures).await
+    }
+}
+
+impl std::fmt::Debug for EngineRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineRegistry")
+            .field(
+                "engines",
+                &self.engines.iter().map(|e| e.name()).collect::<Vec<_>>(),
+            )
+            .finish()
     }
 }
 
@@ -242,16 +273,25 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_default_pool() {
+    fn test_default_pool_has_three_engines() {
         let registry = EngineRegistry::default_pool();
-        assert!(registry.is_empty());
-        assert!(registry.list().is_empty());
-        assert!(registry.get("duckduckgo").is_none());
+        assert!(!registry.is_empty());
+        assert_eq!(registry.len(), 3);
+        let names = registry.list();
+        assert!(names.contains(&"duckduckgo"));
+        assert!(names.contains(&"bing"));
+        assert!(names.contains(&"mojeek"));
+        assert!(registry.get("duckduckgo").is_some());
+        assert!(registry.get("bing").is_some());
+        assert!(registry.get("mojeek").is_some());
+        assert!(registry.get("nonexistent").is_none());
     }
 
     #[test]
     fn test_register_list_get() {
-        let mut registry = EngineRegistry::default_pool();
+        let mut registry = EngineRegistry {
+            engines: Vec::new(),
+        };
         registry.register(Arc::new(FakeEngine::new("alpha", 1)));
         registry.register(Arc::new(FakeEngine::new("beta", 2)));
         assert_eq!(registry.list(), vec!["alpha", "beta"]);
@@ -263,7 +303,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_fan_out_collects_results_and_errors() {
-        let mut registry = EngineRegistry::default_pool();
+        let mut registry = EngineRegistry {
+            engines: Vec::new(),
+        };
         registry.register(Arc::new(FakeEngine::new("ok1", 2)));
         registry.register(Arc::new(FakeEngine::failing("bad")));
         registry.register(Arc::new(FakeEngine::new("ok2", 1)));
@@ -299,7 +341,9 @@ mod tests {
     #[tokio::test]
     async fn test_fan_out_respects_concurrency_limit() {
         let delay = Duration::from_millis(50);
-        let mut registry = EngineRegistry::default_pool();
+        let mut registry = EngineRegistry {
+            engines: Vec::new(),
+        };
         // Track total concurrent engines across all engines (shared counter)
         let active_total = Arc::new(AtomicUsize::new(0));
         let max_concurrent = Arc::new(AtomicUsize::new(0));
@@ -330,7 +374,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_fan_out_empty_registry_returns_empty() {
-        let registry = EngineRegistry::default_pool();
+        let registry = EngineRegistry {
+            engines: Vec::new(),
+        };
         let outcomes = registry.fan_out_search("rust", 5, None, 4).await;
         assert!(outcomes.is_empty());
     }

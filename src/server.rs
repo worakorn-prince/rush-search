@@ -1,14 +1,16 @@
-//! MCP server entry: `AppServer` with `ping` and `server_info` tools.
+//! MCP server entry: `AppServer` with `ping`, `server_info`, and `engines` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
 use crate::config::AppConfig;
+use crate::engines::EngineRegistry;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, ServerCapabilities, ServerConfig};
 use rmcp::transport::stdio;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The application server. Cloneable so rmcp can serve multiple connections.
@@ -17,6 +19,7 @@ pub struct AppServer {
     tool_router: ToolRouter<Self>,
     started_at: Instant,
     config: AppConfig,
+    engine_registry: Arc<EngineRegistry>,
 }
 
 impl Default for AppServer {
@@ -30,6 +33,7 @@ impl AppServer {
         Self {
             tool_router: Self::tool_router(),
             started_at: Instant::now(),
+            engine_registry: Arc::new(EngineRegistry::default_pool()),
             config,
         }
     }
@@ -37,6 +41,11 @@ impl AppServer {
     /// Returns a reference to the loaded application configuration.
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    /// Returns a reference to the engine registry.
+    pub fn engine_registry(&self) -> &EngineRegistry {
+        &self.engine_registry
     }
 }
 
@@ -52,6 +61,20 @@ pub struct PingArgs {
 pub struct ServerInfoResult {
     name: String,
     version: String,
+}
+
+/// Engine information returned by the `engines` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EngineInfo {
+    name: String,
+    description: String,
+    categories: Vec<String>,
+}
+
+/// Result shape for `engines` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EnginesResult {
+    engines: Vec<EngineInfo>,
 }
 
 #[tool_router(router = tool_router)]
@@ -85,6 +108,28 @@ impl AppServer {
         };
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string(&info).unwrap(),
+        )]))
+    }
+
+    /// List all available search engines with their descriptions and categories.
+    #[tool(
+        name = "engines",
+        description = "List all registered search engines with their names, descriptions, and categories."
+    )]
+    async fn engines(&self) -> Result<CallToolResult, ErrorData> {
+        let engines: Vec<EngineInfo> = self
+            .engine_registry
+            .iter()
+            .map(|engine| EngineInfo {
+                name: engine.name().to_string(),
+                description: engine.description().to_string(),
+                categories: engine.categories().iter().map(|c| c.to_string()).collect(),
+            })
+            .collect();
+
+        let result = EnginesResult { engines };
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string(&result).unwrap(),
         )]))
     }
 }
