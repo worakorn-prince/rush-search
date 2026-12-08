@@ -34,6 +34,13 @@ impl Default for EngineRegistry {
 }
 
 impl EngineRegistry {
+    /// Create an empty registry (for testing).
+    pub fn new() -> Self {
+        Self {
+            engines: Vec::new(),
+        }
+    }
+
     /// The default engine pool with DuckDuckGo, Bing, and Mojeek.
     pub fn default_pool() -> Self {
         let client = Client::builder()
@@ -152,6 +159,8 @@ mod tests {
         max_active: Arc<AtomicUsize>,
         shared_active: Option<Arc<AtomicUsize>>,
         shared_max: Option<Arc<AtomicUsize>>,
+        /// Custom results to return (overrides result_count)
+        results: Vec<SearchResult>,
     }
 
     impl FakeEngine {
@@ -165,14 +174,22 @@ mod tests {
                 max_active: Arc::new(AtomicUsize::new(0)),
                 shared_active: None,
                 shared_max: None,
+                results: Vec::new(),
             }
         }
 
         fn failing(name: &str) -> Self {
             Self {
                 fail: true,
+                results: Vec::new(),
                 ..Self::new(name, 0)
             }
+        }
+
+        #[allow(dead_code)]
+        fn with_results(mut self, results: Vec<SearchResult>) -> Self {
+            self.results = results;
+            self
         }
 
         fn with_delay(mut self, delay: Duration) -> Self {
@@ -243,6 +260,8 @@ mod tests {
                         engine: self.name.clone(),
                         message: "fake failure".to_string(),
                     })
+                } else if !self.results.is_empty() {
+                    Ok(self.results.clone())
                 } else {
                     Ok((0..self.result_count)
                         .map(|i| SearchResult {

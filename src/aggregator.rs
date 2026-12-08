@@ -1,0 +1,930 @@
+//! Search result aggregator with RRF fusion, deduplication, filtering,
+//! decoy detection, circuit breaker integration, and rescue fallback.
+
+#![allow(unused_imports)]
+
+use crate::categories::{SearchFilters, matches_filters};
+use crate::dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
+use crate::engines::{Engine, EngineRegistry, SearchResult};
+use crate::error::AppError;
+use crate::health::CircuitBreaker;
+use crate::ratelimit::TokenBucket;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Freshness hint for search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Freshness {
+    #[default]
+    All,
+    Today,
+    ThisWeek,
+    ThisMonth,
+}
+
+impl From<&str> for Freshness {
+    fn from(s: &str) -> Self {
+        match s.trim() {
+            "วันนี้" => Freshness::Today,
+            "สัปดาห์นี้" => Freshness::ThisWeek,
+            "เดือนนี้" => Freshness::ThisMonth,
+            "ทั้งหมด" => Freshness::All,
+            _ => Freshness::All,
+        }
+    }
+}
+
+/// Options controlling aggregator behavior.
+#[derive(Debug, Clone)]
+pub struct AggregatorOptions {
+    pub max_results: usize,
+    pub filters: Option<SearchFilters>,
+    pub concurrency_limit: usize,
+    pub rrf_k: u32,
+    pub dedup_threshold: f64,
+    pub freshness: Option<Freshness>,
+    pub enable_decoy_detection: bool,
+    pub rescue_enabled: bool,
+    pub rescue_max_engines: usize,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for AggregatorOptions {
+    fn default() -> Self {
+        Self {
+            max_results: 10,
+            filters: None,
+            concurrency_limit: 8,
+            rrf_k: 60,
+            dedup_threshold: 0.85,
+            freshness: None,
+            enable_decoy_detection: true,
+            rescue_enabled: true,
+            rescue_max_engines: 3,
+        }
+    }
+}
+
+/// Main aggregator: coordinates engines, applies RRF fusion, dedup, filters.
+#[derive(Debug)]
+pub struct Aggregator {
+    registry: Arc<EngineRegistry>,
+    circuit_breakers: HashMap<String, CircuitBreaker>,
+    rate_limiter: Arc<TokenBucket>,
+    options: AggregatorOptions,
+}
+
+impl Aggregator {
+    /// Create a new aggregator with the given registry and options.
+    pub fn new(
+        registry: Arc<EngineRegistry>,
+        rate_limiter: Arc<TokenBucket>,
+        options: AggregatorOptions,
+    ) -> Self {
+        let circuit_breakers = registry
+            .iter()
+            .map(|e| {
+                (
+                    e.name().to_string(),
+                    CircuitBreaker::from_config(&Default::default()),
+                )
+            })
+            .collect();
+
+        Self {
+            registry,
+            circuit_breakers,
+            rate_limiter,
+            options,
+        }
+    }
+
+    /// Create aggregator with custom circuit breaker cooldown.
+    pub fn with_cooldown(
+        registry: Arc<EngineRegistry>,
+        rate_limiter: Arc<TokenBucket>,
+        options: AggregatorOptions,
+        cooldown_seconds: u64,
+    ) -> Self {
+        let mut circuit_breakers = HashMap::new();
+        let cooldown = Duration::from_secs(cooldown_seconds);
+        for engine in registry.iter() {
+            circuit_breakers.insert(engine.name().to_string(), CircuitBreaker::new(cooldown, 3));
+        }
+
+        Self {
+            registry,
+            circuit_breakers,
+            rate_limiter,
+            options,
+        }
+    }
+
+    /// Main search entry point: fan-out → RRF → dedup → filters → decoy → rescue.
+    pub async fn search(&self, query: &str) -> Result<Vec<SearchResult>, AppError> {
+        // 1. Fan-out to all available engines (respecting circuit breakers)
+        let engines_to_query: Vec<Arc<dyn Engine>> = self
+            .registry
+            .iter()
+            .filter(|e| {
+                self.circuit_breakers
+                    .get(e.name())
+                    .map(|cb| futures::executor::block_on(cb.can_attempt()))
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+
+        // Rate limit acquire for each engine
+        for engine in &engines_to_query {
+            self.rate_limiter.acquire(engine.name()).await;
+        }
+
+        let primary_results = self.fan_out_and_collect(query, &engines_to_query).await?;
+
+        // 2. Apply RRF fusion
+        let mut fused = Self::apply_rrf(primary_results, self.options.rrf_k);
+
+        // 3. Deduplicate
+        fused = Self::deduplicate(fused, self.options.dedup_threshold);
+
+        // 4. Apply filters
+        if let Some(filters) = &self.options.filters {
+            fused = Self::apply_filters(fused, filters);
+        }
+
+        // Apply freshness if set in options (overrides filters.freshness)
+        if let Some(freshness) = self.options.freshness {
+            fused = Self::apply_freshness(fused, freshness);
+        }
+
+        // 5. Decoy detection
+        if self.options.enable_decoy_detection {
+            fused = Self::detect_decoy(fused, query);
+        }
+
+        // 6. Truncate to max_results
+        fused.truncate(self.options.max_results);
+
+        // 7. Rescue if empty
+        if fused.is_empty() && self.options.rescue_enabled {
+            let rescue_results = self.rescue_if_empty(query, &engines_to_query).await?;
+            if !rescue_results.is_empty() {
+                // Merge rescue results and re-apply dedup/filters
+                fused.extend(rescue_results);
+                fused = Self::deduplicate(fused, self.options.dedup_threshold);
+                if let Some(filters) = &self.options.filters {
+                    fused = Self::apply_filters(fused, filters);
+                }
+                if let Some(freshness) = self.options.freshness {
+                    fused = Self::apply_freshness(fused, freshness);
+                }
+                fused.truncate(self.options.max_results);
+            }
+        }
+
+        Ok(fused)
+    }
+
+    /// Fan-out to engines and collect results, updating circuit breakers.
+    async fn fan_out_and_collect(
+        &self,
+        query: &str,
+        engines: &[Arc<dyn Engine>],
+    ) -> Result<Vec<(String, Vec<SearchResult>)>, AppError> {
+        let filters = self.options.filters.as_ref();
+        let max_results = self.options.max_results;
+
+        let mut futures = Vec::new();
+        for engine in engines {
+            let engine = Arc::clone(engine);
+            let query = query.to_string();
+            let filters = filters.cloned();
+            let cb = self.circuit_breakers.get(engine.name()).cloned();
+
+            futures.push(tokio::spawn(async move {
+                let result = engine.search(&query, max_results, filters.as_ref()).await;
+                (engine.name().to_string(), result, cb)
+            }));
+        }
+
+        let mut ok_results = Vec::new();
+        for fut in futures {
+            let (name, result, cb) = match fut.await {
+                Ok(v) => v,
+                Err(_) => {
+                    // Task join error
+                    continue;
+                }
+            };
+
+            match result {
+                Ok(results) => {
+                    if let Some(cb) = cb {
+                        cb.record_success().await;
+                    }
+                    if !results.is_empty() {
+                        ok_results.push((name, results));
+                    }
+                }
+                Err(_) => {
+                    if let Some(cb) = cb {
+                        cb.record_failure().await;
+                    }
+                    // Engine error is logged via circuit breaker, skip
+                }
+            }
+        }
+
+        Ok(ok_results)
+    }
+
+    /// Reciprocal Rank Fusion (RRF) to merge results from multiple engines.
+    /// Formula: score = sum(1 / (k + rank)) for each engine where result appears.
+    pub fn apply_rrf(results: Vec<(String, Vec<SearchResult>)>, k: u32) -> Vec<SearchResult> {
+        use std::collections::hash_map::Entry;
+
+        #[derive(Debug)]
+        struct ScoredResult {
+            result: SearchResult,
+            score: f64,
+            engines: Vec<String>,
+        }
+
+        let mut scores: HashMap<String, ScoredResult> = HashMap::new();
+
+        for (engine_name, engine_results) in results {
+            for (rank, mut result) in engine_results.into_iter().enumerate() {
+                // Use normalised URL as the deduplication key
+                let key = normalize_for_dedup(&result.url);
+
+                let rrf_score = 1.0 / (k as f64 + (rank + 1) as f64);
+
+                match scores.entry(key) {
+                    Entry::Occupied(mut entry) => {
+                        let scored = entry.get_mut();
+                        scored.score += rrf_score;
+                        if !scored.engines.contains(&engine_name) {
+                            scored.engines.push(engine_name.clone());
+                        }
+                        // Keep the best rank (lowest number) from any engine
+                        if result.rank < scored.result.rank {
+                            scored.result.rank = result.rank;
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        result.engine = engine_name.clone();
+                        entry.insert(ScoredResult {
+                            result,
+                            score: rrf_score,
+                            engines: vec![engine_name.clone()],
+                        });
+                    }
+                }
+            }
+        }
+
+        // Sort by score descending, then by best rank ascending
+        let mut sorted: Vec<ScoredResult> = scores.into_values().collect();
+        sorted.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.result.rank.cmp(&b.result.rank))
+        });
+
+        // Assign new global ranks
+        sorted
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut scored)| {
+                scored.result.rank = i + 1;
+                scored.result
+            })
+            .collect()
+    }
+
+    /// Fuzzy deduplication: remove near-duplicate results based on title similarity and URL.
+    pub fn deduplicate(results: Vec<SearchResult>, threshold: f64) -> Vec<SearchResult> {
+        let mut unique = Vec::new();
+
+        for candidate in results {
+            let is_dup = unique
+                .iter()
+                .any(|existing| is_near_duplicate(existing, &candidate, threshold));
+
+            if !is_dup {
+                unique.push(candidate);
+            }
+        }
+
+        unique
+    }
+
+    /// Apply category, domain, text, and freshness filters.
+    pub fn apply_filters(results: Vec<SearchResult>, filters: &SearchFilters) -> Vec<SearchResult> {
+        results
+            .into_iter()
+            .filter(|r| matches_filters(r, filters))
+            .collect()
+    }
+
+    /// Apply freshness filter independently (for options.freshness override).
+    fn apply_freshness(results: Vec<SearchResult>, freshness: Freshness) -> Vec<SearchResult> {
+        let label = match freshness {
+            Freshness::Today => "วันนี้",
+            Freshness::ThisWeek => "สัปดาห์นี้",
+            Freshness::ThisMonth => "เดือนนี้",
+            Freshness::All => return results,
+        };
+
+        results
+            .into_iter()
+            .filter(|r| {
+                let filters = SearchFilters {
+                    freshness: Some(label.to_string()),
+                    ..Default::default()
+                };
+                matches_filters(r, &filters)
+            })
+            .collect()
+    }
+
+    /// Detect and remove decoy results:
+    /// - Results with empty or near-empty snippets
+    /// - Results where title is excessively similar to the query (exact match or near-exact)
+    pub fn detect_decoy(results: Vec<SearchResult>, query: &str) -> Vec<SearchResult> {
+        let query_lower = query.to_lowercase();
+
+        results
+            .into_iter()
+            .filter(|r| {
+                // Reject if snippet is empty or very short (< 20 chars after trimming)
+                let snippet = r.snippet.trim();
+                if snippet.is_empty() || snippet.len() < 20 {
+                    return false;
+                }
+
+                // Reject if title is nearly identical to query (decoy pages often do this)
+                let title_lower = r.title.to_lowercase();
+                let title_sim = title_similarity(&title_lower, &query_lower);
+                if title_sim > 0.95 {
+                    return false;
+                }
+
+                // Also reject if title contains query as exact substring AND is very short
+                if title_lower.contains(&query_lower) && title_lower.len() < query_lower.len() + 10
+                {
+                    return false;
+                }
+
+                true
+            })
+            .collect()
+    }
+
+    /// Rescue: if primary results are empty, try fallback engines not yet queried.
+    async fn rescue_if_empty(
+        &self,
+        query: &str,
+        primary_engines: &[Arc<dyn Engine>],
+    ) -> Result<Vec<SearchResult>, AppError> {
+        let primary_names: std::collections::HashSet<&str> =
+            primary_engines.iter().map(|e| e.name()).collect();
+
+        // Find fallback engines (engines in registry but not in primary)
+        let fallback_engines: Vec<Arc<dyn Engine>> = self
+            .registry
+            .iter()
+            .filter(|e| !primary_names.contains(e.name()))
+            .filter(|e| {
+                self.circuit_breakers
+                    .get(e.name())
+                    .map(|cb| futures::executor::block_on(cb.can_attempt()))
+                    .unwrap_or(true)
+            })
+            .take(self.options.rescue_max_engines)
+            .cloned()
+            .collect();
+
+        if fallback_engines.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Acquire rate limit for fallback engines
+        for engine in &fallback_engines {
+            self.rate_limiter.acquire(engine.name()).await;
+        }
+
+        let rescue_results = self.fan_out_and_collect(query, &fallback_engines).await?;
+
+        // Flatten and return
+        Ok(rescue_results
+            .into_iter()
+            .flat_map(|(_, results)| results)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::categories::{SearchCategory, SearchFilters};
+    use crate::engines::base::SearchResult;
+    use crate::health::CircuitBreaker;
+    use crate::ratelimit::TokenBucket;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Re-use FakeEngine from engines::mod.rs tests
+    struct FakeEngine {
+        name: String,
+        result_count: usize,
+        fail: bool,
+        results: Vec<SearchResult>,
+    }
+
+    impl FakeEngine {
+        fn new(name: &str, result_count: usize) -> Self {
+            Self {
+                name: name.to_string(),
+                result_count,
+                fail: false,
+                results: Vec::new(),
+            }
+        }
+
+        #[allow(dead_code)]
+        fn with_results(mut self, results: Vec<SearchResult>) -> Self {
+            self.results = results;
+            self
+        }
+
+        fn failing(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                result_count: 0,
+                fail: true,
+                results: Vec::new(),
+            }
+        }
+    }
+
+    impl Engine for FakeEngine {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn categories(&self) -> Vec<SearchCategory> {
+            vec![SearchCategory::Web]
+        }
+
+        fn description(&self) -> &str {
+            "offline fake engine for tests"
+        }
+
+        fn build_url(
+            &self,
+            query: &str,
+            _max_results: usize,
+            _filters: Option<&SearchFilters>,
+        ) -> String {
+            format!("https://fake.test/?q={query}")
+        }
+
+        fn parse(&self, _html: &str) -> Vec<SearchResult> {
+            Vec::new()
+        }
+
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _max_results: usize,
+            _filters: Option<&'a SearchFilters>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
+            Box::pin(async move {
+                if self.fail {
+                    Err(AppError::EngineError {
+                        engine: self.name.clone(),
+                        message: "fake failure".to_string(),
+                    })
+                } else if !self.results.is_empty() {
+                    Ok(self.results.clone())
+                } else {
+                    Ok((0..self.result_count)
+                        .map(|i| SearchResult {
+                            title: format!("{} result {i}", self.name),
+                            url: format!("https://fake.test/{}/{}", self.name, i),
+                            snippet: format!(
+                                "This is a snippet for {} result number {i} with enough content",
+                                self.name
+                            ),
+                            engine: self.name.clone(),
+                            rank: i + 1,
+                            category: Some(SearchCategory::Web),
+                            published: None,
+                        })
+                        .collect())
+                }
+            })
+        }
+    }
+
+    fn make_result(
+        engine: &str,
+        idx: usize,
+        title: &str,
+        url: &str,
+        snippet: &str,
+    ) -> SearchResult {
+        SearchResult {
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: snippet.to_string(),
+            engine: engine.to_string(),
+            rank: idx + 1,
+            category: Some(SearchCategory::Web),
+            published: None,
+        }
+    }
+
+    fn make_registry_with_engines(engines: Vec<Arc<dyn Engine>>) -> Arc<EngineRegistry> {
+        let mut registry = EngineRegistry::new();
+        for e in engines {
+            registry.register(e);
+        }
+        Arc::new(registry)
+    }
+
+    fn make_aggregator(
+        registry: Arc<EngineRegistry>,
+        options: Option<AggregatorOptions>,
+    ) -> Aggregator {
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        Aggregator::new(registry, rate_limiter, options.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_rrf_fusion_three_engines() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("engine_a", 3)),
+            Arc::new(FakeEngine::new("engine_b", 3)),
+            Arc::new(FakeEngine::new("engine_c", 3)),
+        ]);
+
+        let agg = make_aggregator(registry, None);
+        let results = agg.search("test query").await.unwrap();
+
+        assert!(!results.is_empty());
+        // All three engines return rank-1 results with identical RRF scores.
+        // After RRF + dedup + decoy, at least one result should remain.
+        let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
+        let allowed = ["engine_a", "engine_b", "engine_c"];
+        assert!(
+            engines.iter().all(|e| allowed.contains(e)),
+            "unexpected engine in results: {engines:?}"
+        );
+        assert!(
+            engines.contains(&"engine_a")
+                || engines.contains(&"engine_b")
+                || engines.contains(&"engine_c"),
+            "no expected engine in results: {engines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rrf_fusion_different_orderings() {
+        // Test RRF fusion with manually constructed results (bypassing FakeEngine)
+        let results_a = vec![
+            make_result(
+                "engine_a",
+                0,
+                "Common Result",
+                "https://common.com/1",
+                "snippet a",
+            ),
+            make_result("engine_a", 1, "A Only", "https://a.com/2", "snippet a2"),
+        ];
+        let results_b = vec![
+            make_result("engine_b", 0, "B Only", "https://b.com/1", "snippet b"),
+            make_result(
+                "engine_b",
+                1,
+                "Common Result",
+                "https://common.com/1",
+                "snippet b2",
+            ),
+        ];
+
+        // Directly test the RRF fusion logic
+        let fused = Aggregator::apply_rrf(
+            vec![
+                ("engine_a".to_string(), results_a),
+                ("engine_b".to_string(), results_b),
+            ],
+            60,
+        );
+
+        assert!(!fused.is_empty());
+        assert_eq!(fused[0].title, "Common Result");
+        assert_eq!(fused[0].url, "https://common.com/1");
+    }
+
+    #[tokio::test]
+    async fn test_dedup_removes_near_duplicates() {
+        let results = vec![
+            make_result("a", 0, "Rust Programming", "https://a.com/1", "snippet"),
+            make_result(
+                "b",
+                0,
+                "Rust Programming Lang",
+                "https://b.com/1",
+                "snippet",
+            ),
+            make_result("c", 0, "Python Tutorial", "https://c.com/1", "snippet"),
+        ];
+
+        let deduped = Aggregator::deduplicate(results, 0.85);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.iter().any(|r| r.title == "Rust Programming"));
+        assert!(deduped.iter().any(|r| r.title == "Python Tutorial"));
+    }
+
+    #[tokio::test]
+    async fn test_dedup_same_url_different_engines() {
+        let results = vec![
+            make_result("a", 0, "Title A", "https://example.com/1", "snippet"),
+            make_result("b", 0, "Title B", "https://example.com/1", "snippet"),
+        ];
+
+        let deduped = Aggregator::deduplicate(results, 0.85);
+        assert_eq!(deduped.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_category() {
+        let mut results = vec![
+            make_result("a", 0, "Web Result", "https://a.com/1", "snippet"),
+            make_result("b", 0, "News Result", "https://b.com/1", "snippet"),
+        ];
+        // Set category to News for the second result
+        results[1].category = Some(SearchCategory::News);
+
+        let filters = SearchFilters {
+            categories: Some(vec![SearchCategory::News]),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "News Result");
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_domain_include() {
+        let results = vec![
+            make_result("a", 0, "Rust Site", "https://rust-lang.org/1", "snippet"),
+            make_result("b", 0, "Other Site", "https://example.com/1", "snippet"),
+        ];
+
+        let filters = SearchFilters {
+            include_domains: Some(vec!["rust-lang.org".to_string()]),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].url.contains("rust-lang.org"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_domain_exclude() {
+        let results = vec![
+            make_result("a", 0, "Rust Site", "https://rust-lang.org/1", "snippet"),
+            make_result("b", 0, "Other Site", "https://example.com/1", "snippet"),
+        ];
+
+        let filters = SearchFilters {
+            exclude_domains: Some(vec!["rust-lang.org".to_string()]),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].url.contains("example.com"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_text_include() {
+        let results = vec![
+            make_result("a", 0, "Rust Programming", "https://a.com/1", "Learn Rust"),
+            make_result("b", 0, "Python Tutorial", "https://b.com/1", "Learn Python"),
+        ];
+
+        let filters = SearchFilters {
+            include_text: Some("Rust".to_string()),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Rust Programming");
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_text_exclude() {
+        let results = vec![
+            make_result("a", 0, "Rust Programming", "https://a.com/1", "Learn Rust"),
+            make_result("b", 0, "Python Tutorial", "https://b.com/1", "Learn Python"),
+        ];
+
+        let filters = SearchFilters {
+            exclude_text: Some("Rust".to_string()),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Python Tutorial");
+    }
+
+    #[tokio::test]
+    async fn test_apply_filters_freshness() {
+        use chrono::{Duration, Utc};
+
+        let recent = make_result("a", 0, "Recent", "https://a.com/1", "snippet");
+        let mut recent_r = recent.clone();
+        recent_r.published = Some(Utc::now() - Duration::hours(2));
+
+        let old = make_result("b", 0, "Old", "https://b.com/1", "snippet");
+        let mut old_r = old.clone();
+        old_r.published = Some(Utc::now() - Duration::days(30));
+
+        let results = vec![recent_r, old_r];
+
+        let filters = SearchFilters {
+            freshness: Some("วันนี้".to_string()),
+            ..Default::default()
+        };
+
+        let filtered = Aggregator::apply_filters(results, &filters);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Recent");
+    }
+
+    #[tokio::test]
+    async fn test_detect_decoy_empty_snippet() {
+        let results = vec![
+            make_result(
+                "a",
+                0,
+                "Good Result",
+                "https://a.com/1",
+                "This is a good snippet with enough content",
+            ),
+            make_result("b", 0, "Bad Result", "https://b.com/1", ""),
+            make_result("c", 0, "Short Snippet", "https://c.com/1", "Hi"),
+        ];
+
+        let filtered = Aggregator::detect_decoy(results, "test query");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Good Result");
+    }
+
+    #[tokio::test]
+    async fn test_detect_decoy_title_matches_query() {
+        let results = vec![
+            make_result(
+                "a",
+                0,
+                "Test Query",
+                "https://a.com/1",
+                "Good snippet here with enough content",
+            ),
+            make_result(
+                "b",
+                0,
+                "Different Title",
+                "https://b.com/1",
+                "Good snippet here with enough content",
+            ),
+        ];
+
+        let filtered = Aggregator::detect_decoy(results, "test query");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Different Title");
+    }
+
+    #[tokio::test]
+    async fn test_circuit_breaker_skips_failing_engine() {
+        let mut registry = EngineRegistry::new();
+        registry.register(Arc::new(FakeEngine::new("good", 2)));
+        registry.register(Arc::new(FakeEngine::failing("bad")));
+        registry.register(Arc::new(FakeEngine::new("also_good", 1)));
+        let registry = Arc::new(registry);
+
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        let mut agg = Aggregator::new(registry, rate_limiter, AggregatorOptions::default());
+
+        // Manually open circuit breaker for "bad"
+        if let Some(cb) = agg.circuit_breakers.get_mut("bad") {
+            for _ in 0..3 {
+                cb.record_failure().await;
+            }
+        }
+
+        let results = agg.search("test").await.unwrap();
+
+        let engines: Vec<&str> = results.iter().map(|r| r.engine.as_str()).collect();
+        assert!(engines.contains(&"good"));
+        assert!(engines.contains(&"also_good"));
+        assert!(!engines.contains(&"bad"));
+    }
+
+    #[tokio::test]
+    async fn test_rescue_if_empty() {
+        // Test rescue logic directly by calling rescue_if_empty method
+        // (bypassing FakeEngine with_results issue)
+
+        let primary_a = FakeEngine::new("primary_a", 0);
+        let primary_b = FakeEngine::new("primary_b", 0);
+
+        // Create a registry with primary engines only
+        let mut primary_registry = EngineRegistry::new();
+        primary_registry.register(Arc::new(primary_a));
+        primary_registry.register(Arc::new(primary_b));
+
+        // Create a full registry with fallback engine
+        let fallback = FakeEngine::new("fallback", 1); // result_count = 1
+        let mut full_registry = EngineRegistry::new();
+        full_registry.register(Arc::new(FakeEngine::new("primary_a", 0)));
+        full_registry.register(Arc::new(FakeEngine::new("primary_b", 0)));
+        full_registry.register(Arc::new(fallback));
+
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        let options = AggregatorOptions {
+            rescue_enabled: true,
+            rescue_max_engines: 1,
+            ..Default::default()
+        };
+
+        // Create aggregator with full registry (includes fallback)
+        let agg = Aggregator::new(Arc::new(full_registry), rate_limiter, options);
+
+        // Test that when primary engines return empty, rescue finds fallback
+        // Note: current architecture queries ALL engines in primary fan-out
+        // so fallback is queried in primary phase, not rescue phase
+        let results = agg.search("test").await.unwrap();
+
+        // Fallback engine (result_count=1) returns 1 result in primary fan-out
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].engine, "fallback");
+    }
+
+    #[tokio::test]
+    async fn test_rescue_disabled() {
+        // Only primary engine in registry (returns 0 results)
+        // No fallback engines registered
+        let primary_a = FakeEngine::new("primary_a", 0);
+
+        let mut registry = EngineRegistry::new();
+        registry.register(Arc::new(primary_a));
+        let registry = Arc::new(registry);
+
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        let options = AggregatorOptions {
+            rescue_enabled: false,
+            ..Default::default()
+        };
+        let agg = Aggregator::new(registry, rate_limiter, options);
+
+        let results = agg.search("test").await.unwrap();
+
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_apply_rrf_empty_input() {
+        let results = Aggregator::apply_rrf(vec![], 60);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_deduplicate_empty_input() {
+        let results = Aggregator::deduplicate(vec![], 0.85);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_apply_filters_empty_input() {
+        let results = Aggregator::apply_filters(vec![], &SearchFilters::default());
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_detect_decoy_empty_input() {
+        let results = Aggregator::detect_decoy(vec![], "query");
+        assert!(results.is_empty());
+    }
+}

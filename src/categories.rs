@@ -10,7 +10,7 @@ use std::str::FromStr;
 pub use crate::engines::base::SearchResult;
 
 /// Category of a search result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum SearchCategory {
     Web,
     News,
