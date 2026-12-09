@@ -94,7 +94,8 @@ pub fn format_search_results(
                 query,
                 total: results.len(),
             };
-            serde_json::to_string(&response).expect("search results always serialize to JSON")
+            serde_json::to_string(&response)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_string())
         }
         OutputFormat::Markdown => {
             let mut out = format!("# ผลการค้นหา: {query}\n\nพบ {} รายการ\n", results.len());
@@ -144,7 +145,8 @@ pub fn format_fetched_page(page: &FetchedPage, format: OutputFormat) -> String {
                 metadata: &page.metadata,
                 hash: &page.hash,
             };
-            serde_json::to_string(&json).expect("fetched page always serializes to JSON")
+            serde_json::to_string(&json)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_string())
         }
         OutputFormat::Markdown => {
             let mut out = String::new();

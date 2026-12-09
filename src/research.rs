@@ -145,7 +145,8 @@ pub fn format_research(query: &str, items: &[ResearchItem], format: OutputFormat
     match format {
         OutputFormat::Json => {
             let json: Vec<ResearchItemJson> = items.iter().map(ResearchItemJson::from).collect();
-            serde_json::to_string(&json).expect("research items always serialize to JSON")
+            serde_json::to_string(&json)
+                .unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".to_string())
         }
         OutputFormat::Markdown => {
             let mut out = format!("# Research: {query}\n\nพบ {} รายการ\n", items.len());
@@ -397,7 +398,9 @@ mod tests {
             make_result(2, "Bravo report", &format!("{base}/1")),
             make_result(3, "Charlie note", &format!("{base}/2")),
         ];
-        let aggregator = make_aggregator(results, 2);
+        // The aggregator may return 3 results (max_results = 5); research must
+        // still fetch only `max_pages` (2) of them.
+        let aggregator = make_aggregator(results, 5);
 
         let options = ResearchOptions {
             max_pages: 2,

@@ -1,54 +1,133 @@
 ﻿# rush-search
 
 Search MCP Server (Rust) — a keyless, multi-engine web search, page fetch, and
-document reading server exposing tools via the Model Context Protocol (MCP).
+research server that exposes its capabilities as tools over the Model Context
+Protocol (MCP).
 
-## Design source
+No API keys are required: it talks to public search engines, extracts the main
+content of pages, and caches results locally.
 
-See `docs/architecture.md` for the full architecture (aggregator with RRF
-ranking, circuit breaker, SQLite cache with FTS5, SSRF guard, engine trait).
+## Features (MVP)
 
-## Build
+- **Search**: concurrent fan-out to DuckDuckGo, Bing and Mojeek, fused with
+  Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per
+  engine. Circuit breaker + fallback-engine rescue when a primary engine fails.
+- **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
+  reader-mode extraction, content hashing and SQLite caching.
+- **Fetch batch**: concurrent multi-URL fetch (max 50 URLs).
+- **Research**: search + fetch the top results' full content in one call.
+- **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
+  tool call.
+- **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
+  eviction.
+- **stdio MCP transport**: JSON-RPC over stdin/stdout; logs go to stderr only.
 
-This project uses the Rust toolchain installed on drive D: (it is not on the
-system PATH). Use the wrapper script for every cargo command (target host is
-`x86_64-pc-windows-gnu` / MinGW — no MSVC, CMake or NASM required):
+## Quick start
+
+### Prerequisites
+
+This project uses the Rust toolchain installed on drive `D:` (it is not on the
+system `PATH`). Target host is `x86_64-pc-windows-gnu` / MinGW — no MSVC,
+CMake or NASM is required.
+
+Use the wrapper script for every cargo command:
 
 ```powershell
 # From the repo root:
 .\scripts\cargo.cmd build
+.\scripts\cargo.cmd build --release
 .\scripts\cargo.cmd test
 .\scripts\cargo.cmd clippy --all-targets -- -D warnings
-.\scripts\cargo.cmd fmt
+.\scripts\cargo.cmd fmt --check
 ```
 
-Or set the environment once per shell:
+Or configure the environment once per shell:
 
 ```powershell
 . .\scripts\env.ps1
-cargo build
+cargo build --release
 ```
 
-## Run (stdio transport, default)
+### Run the server (stdio transport)
 
 ```powershell
-.\scripts\cargo.cmd run
+.\scripts\cargo.cmd run --release
 ```
 
 The server speaks JSON-RPC over stdin/stdout and is ready to be used by any MCP
-client (e.g. OpenCode). Logging goes to stderr only so it never pollutes the
-stdio channel.
+client. It never writes to stdout except for MCP messages; all logging goes to
+stderr.
+
+### Example MCP client configuration
+
+Point your MCP client (e.g. OpenCode) at the built binary:
+
+```json
+{
+  "mcp": {
+    "rush-search": {
+      "type": "local",
+      "command": ["D:\\Coding_Project\\rush-search\\target\\release\\rush-search.exe"],
+      "environment": {
+        "RUSH_SEARCH_LOG_LEVEL": "info"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+### Configuration
+
+Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults.
+Copy `.env.example` to `.env` to get started:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+`.env.example` is a starting template, not a mirror of the defaults: copying it
+**overrides** several built-in defaults. For example it sets
+`RUSH_SEARCH_FALLBACK_ENGINES=duckduckgo` (built-in default: `mojeek`) and
+`RUSH_SEARCH_MAX_CONTENT_CHARS=200000` (built-in default: `100000`). Delete or
+edit the lines you want the built-in defaults for.
+
+### Smoke test (offline)
+
+`tests/mcp_e2e.rs` spawns the binary, performs the full handshake, checks all
+seven tools, fetches pages from a loopback HTTP server, and verifies argument
+validation — with no external network access:
+
+```powershell
+.\scripts\cargo.cmd test --test mcp_e2e
+```
 
 ## MCP tools
 
-| Tool | Arguments | Description |
-|------|-----------|-------------|
-| `ping` | `echo?` | Connectivity check; returns `pong` (plus `echo`) and uptime in ms. |
-| `server_info` | — | Returns server identity (`name`, `version`). |
-| `engines` | — | Lists registered search engines with name, description and categories. |
-| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?` | Fans out to engines concurrently, fuses results with RRF, deduplicates, filters, and returns ranked results with engine attribution. |
-| `fetch` | `url`, `max_chars?` | Fetches one URL: SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction for HTML → cache → truncate. Returns `url`, `content` (Markdown), `content_type`, `title`, `metadata`, `hash`. |
-| `fetch_batch` | `urls` (max 50), `max_chars?` | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); returns one entry per URL, each with content or an `error`. |
+| Tool | Arguments | Default format | What it does |
+|------|-----------|----------------|--------------|
+| `ping` | `echo?` | text | Connectivity check; returns `pong` (plus `echo`) and `uptime_ms`. |
+| `server_info` | — | JSON | Returns server identity: `{ "name": "rush-search", "version": "..." }`. |
+| `engines` | — | JSON | Lists registered engines with `name`, `description`, `categories`. |
+| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. |
+| `fetch` | `url`, `max_chars?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction → cache → truncate. Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
+| `fetch_batch` | `urls` (1–50), `max_chars?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
+| `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
+
+Tool argument notes:
+
+- `max_results` for `search` defaults to `10`.
+- `max_results` for `research` defaults to `5` and must be in `1..=10`.
+- `categories` accepts any of the ten `SearchCategory` values: `academic`,
+  `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
+  `other`. The current engines (DuckDuckGo, Bing, Mojeek) tag every result as
+  `web`, so filtering on another category returns no results.
+- `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
+  (anything else is treated as `"ทั้งหมด"` / all).
+- `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value
+  is a validation error (`-32602`). `research` defaults to Markdown; the other
+  data tools default to JSON.
+- `max_chars` overrides `RUSH_SEARCH_MAX_CONTENT_CHARS` for that call only.
 
 ## Fetch pipeline
 
@@ -57,7 +136,10 @@ stdio channel.
   link-local, reserved/multicast/unspecified/broadcast, and cloud metadata
   endpoints (`169.254.169.254`, metadata domains). IPv4-mapped IPv6
   (`::ffff:127.0.0.1`) and NAT64 (`64:ff9b::/96`) are normalized before the
-  check. Metadata endpoints stay blocked even when private hosts are allowed.
+  check. Metadata **IP literals** (`169.254.169.254`, `…250`, `…253`) stay
+  blocked even when private hosts are allowed; metadata **domains**
+  (`metadata.google.internal`, `metadata.azure.com`, …) are blocked only while
+  `allow_private_hosts` is `false`.
 - **Redirects**: the HTTP client never auto-follows. Every hop (up to 5) is
   validated by the SSRF guard *before* the request is sent, including
   `301/302/303/307/308` and relative `Location` values.
@@ -68,72 +150,50 @@ stdio channel.
   styles, nav, header, footer, …), preserves direct text nodes, converts
   headings/paragraphs/lists/blockquotes/tables/code/images/links to Markdown,
   and emits clean plain text for snippets.
-- **Cache** (`src/cache.rs`): SQLite (bundled rusqlite) with WAL and an FTS5
-  index kept in sync by triggers. Page rows are UPSERTed (stable rowid, no FTS
-  drift) and the index is rebuilt once at startup to heal older databases.
-  Entries expire by TTL (`cache_ttl_seconds`, default 24h) and the store is
-  LRU-evicted to `cache_max_size_mb` (default 500 MB) after each write.
+- **Truncation**: content longer than the effective character cap is cut and a
+  notice stating how many characters were dropped is appended.
 
-## Configuration
+## Search pipeline
 
-Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults.
+- Fan-out to the configured engines with bounded concurrency and a token-bucket
+  rate limiter (global + per-engine).
+- RRF fusion, near-duplicate removal, and category/domain/text/freshness
+  filtering.
+- Circuit breaker per engine; failed engines are skipped until their cooldown
+  expires, and fallback engines rescue empty result sets.
+
+## Cache
+
+- SQLite via bundled `rusqlite`, WAL journal mode, FTS5 index for page content
+  kept in sync by triggers.
+- Page rows are UPSERTed (stable rowid, no FTS drift); the FTS index is
+  rebuilt once at startup to heal older databases.
+- Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
+  store is LRU-evicted to `cache_max_size_mb` (default 500 MB) after writes.
+
+## Configuration reference
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `RUSH_SEARCH_LOG_LEVEL` | `info` | stderr log level (`error`…`trace`). |
 | `RUSH_SEARCH_CACHE_DIR` | `.rush-cache` | SQLite cache directory. |
-| `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24h). |
+| `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24 h). |
 | `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
+| `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
+| `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. |
+| `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. |
+| `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
+| `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
-| `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata endpoints stay blocked. |
+| `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
+| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. |
+| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. |
+| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Reserved for the phase-2 browser backend. |
+| `RUSH_SEARCH_AGENT_BACKEND` | `off` | Reserved for an optional summarization backend. |
 
-## Task Progress
-
-### TASK-001: MCP Server Foundation (DONE)
-- MCP server with stdio transport using the modelcontextprotocol SDK
-- `ping` and `server_info` tools registered
-- Integration test: handshake + ping passes
-
-### TASK-002: Configuration, Categories, Error Handling (DONE)
-- AppConfig with env/.env/CLI priority, typed sections
-- SearchFilters with category, domain, text, freshness
-- AppError unified error enum with thiserror
-- Review fixes: log_level config as source of truth, freshness filter implementation, removed `From<anyhow::Error>`
-
-### TASK-003: Engine Trait, Registry, HTTP Plumbing (DONE - Verified 2026-12-09)
-- Engine trait (object-safe, BoxFuture) + SearchResult struct in `src/engines/base.rs`
-- EngineRegistry with `fan_out_search` using `tokio::sync::Semaphore` for concurrency control
-- HttpFetcher with charset decode (encoding_rs), content-type validation, truncation
-- Session for shared `reqwest::Client` with cookies, gzip, brotli
-- TokenBucket rate limiter (global + per-engine buckets, async acquire/wait)
-- CircuitBreaker state machine (Closed/Open/HalfOpen) with cooldown
-- All unit tests offline (fake engine, ratelimit, circuit breaker, httpfetch loopback, normalize_url)
-- 59 unit tests + 1 integration test passing
-- clippy clean, fmt check passes
-
-### TASK-004: Concrete Search Engines (DONE)
-- DuckDuckGo, Bing and Mojeek implementations
-- HTML parsing with scraper
-- Registered in `EngineRegistry::default_pool()`
-- `engines` tool lists the pool
-
-### TASK-005: Aggregator & Ranking (DONE)
-- RRF (Reciprocal Rank Fusion) merging
-- Deduplication with normalize_url
-- Category/domain/text/freshness filtering
-- Circuit breaker integration
-- Rescue with fallback engines
-- `search` tool exposed over MCP
-
-### TASK-006: Cache Layer & Fetch Layer (DONE)
-- SQLite + FTS5 result/content caching (WAL, UPSERT, startup FTS rebuild, TTL)
-- Size limit enforced after every write (LRU eviction)
-- SSRF guard + per-hop redirect validation in the HTTP layer
-- Reader-mode extraction with tag/role/class noise filtering
-- `fetch` and `fetch_batch` tools over MCP
-
-## Architecture Overview
+## Architecture overview
 
 ```
 MCP Client → MCP Server (stdio) → Tool Layer
@@ -142,7 +202,28 @@ MCP Client → MCP Server (stdio) → Tool Layer
         → HTTP Fetcher / Session / Rate Limiter / Health
         → Cache (SQLite + FTS5)
         → Reader-mode extraction
+        → Research (search + fetch combined)
+    → Formatting layer (JSON / Markdown, truncation, token estimate)
 ```
+
+See `docs/architecture.md` for the full design.
+
+## Known limitations (MVP)
+
+- **S7 — synchronous cache in async paths**: `rusqlite` is synchronous and
+  shared behind a `Mutex`; cache access can serialize under heavy concurrent
+  load. Planned: `spawn_blocking` or a dedicated connection pool in a later
+  phase.
+- **N2 — DNS rebinding**: the SSRF guard validates URLs (and literal IPs), but
+  hostnames are not re-resolved and pinned between the check and the request,
+  so a DNS-rebinding attacker with a cooperating resolver could still reach an
+  internal address. Mitigation is planned for a later phase.
+- **No PDF/DOCX reading or browser rendering yet**: `read_doc`, structured
+  extraction, comparison, downloads, cache search and PDF/DOCX/browser support
+  are phase-2 scope; this MVP ships the seven tools listed above.
+- **Keyless engines are best-effort**: search engines may rate-limit, change
+  markup, or return CAPTCHAs; failures are contained per engine by the circuit
+  breaker and fallback rescue, but result quality can vary over time.
 
 ## License
 

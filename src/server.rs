@@ -282,6 +282,24 @@ pub struct SearchResultResponse {
     pub total: usize,
 }
 
+/// Map MCP search result items into the render-only view used by the Markdown
+/// formatter, preserving every field (title, url, snippet, engine, rank,
+/// category, published).
+fn search_views(items: Vec<SearchResultItem>) -> Vec<SearchResultView> {
+    items
+        .into_iter()
+        .map(|item| SearchResultView {
+            title: item.title,
+            url: item.url,
+            snippet: item.snippet,
+            engine: item.engine,
+            rank: item.rank,
+            category: item.category,
+            published: item.published,
+        })
+        .collect()
+}
+
 #[tool_router(router = tool_router)]
 impl AppServer {
     /// Respond with `pong`. Useful for connectivity checks.
@@ -384,18 +402,7 @@ impl AppServer {
                 json_result(&response)
             }
             OutputFormat::Markdown => {
-                let views: Vec<SearchResultView> = items
-                    .into_iter()
-                    .map(|item| SearchResultView {
-                        title: item.title,
-                        url: item.url,
-                        snippet: item.snippet,
-                        engine: item.engine,
-                        rank: item.rank,
-                        category: item.category,
-                        published: item.published,
-                    })
-                    .collect();
+                let views = search_views(items);
                 text_result(format_search_results(
                     &query,
                     &views,
@@ -607,4 +614,77 @@ pub async fn serve_stdio(config: AppConfig) -> anyhow::Result<()> {
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_search_views_preserves_all_fields() {
+        let items = vec![
+            SearchResultItem {
+                title: "Alpha".to_string(),
+                url: "https://example.com/a".to_string(),
+                snippet: "alpha snippet".to_string(),
+                engine: "duckduckgo".to_string(),
+                rank: 1,
+                category: "web".to_string(),
+                published: Some("2026-01-02T03:04:05+00:00".to_string()),
+            },
+            SearchResultItem {
+                title: "Bravo".to_string(),
+                url: "https://example.com/b".to_string(),
+                snippet: String::new(),
+                engine: "bing".to_string(),
+                rank: 2,
+                category: "news".to_string(),
+                published: None,
+            },
+        ];
+
+        let views = search_views(items);
+        assert_eq!(views.len(), 2);
+
+        assert_eq!(views[0].title, "Alpha");
+        assert_eq!(views[0].url, "https://example.com/a");
+        assert_eq!(views[0].snippet, "alpha snippet");
+        assert_eq!(views[0].engine, "duckduckgo");
+        assert_eq!(views[0].rank, 1);
+        assert_eq!(views[0].category, "web");
+        assert_eq!(
+            views[0].published.as_deref(),
+            Some("2026-01-02T03:04:05+00:00")
+        );
+
+        assert_eq!(views[1].title, "Bravo");
+        assert_eq!(views[1].url, "https://example.com/b");
+        assert_eq!(views[1].snippet, "");
+        assert_eq!(views[1].engine, "bing");
+        assert_eq!(views[1].rank, 2);
+        assert_eq!(views[1].category, "news");
+        assert!(views[1].published.is_none());
+    }
+
+    #[test]
+    fn test_search_views_render_into_markdown() {
+        let items = vec![SearchResultItem {
+            title: "Alpha".to_string(),
+            url: "https://example.com/a".to_string(),
+            snippet: "alpha snippet".to_string(),
+            engine: "duckduckgo".to_string(),
+            rank: 1,
+            category: "web".to_string(),
+            published: None,
+        }];
+
+        let views = search_views(items);
+        let out = format_search_results("rust", &views, OutputFormat::Markdown);
+        assert!(
+            out.contains("1. [Alpha](https://example.com/a)"),
+            "out: {out}"
+        );
+        assert!(out.contains("engine: duckduckgo"), "out: {out}");
+        assert!(out.contains("category: web"), "out: {out}");
+    }
 }
