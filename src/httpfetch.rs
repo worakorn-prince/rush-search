@@ -1,12 +1,19 @@
 //! Plain HTTP fetching for search engines.
 //!
-//! `HttpFetcher` wraps a shared `reqwest::Client`, validates the response
-//! content type, decodes the body using the charset declared by the server
-//! (via `encoding_rs`) and truncates text to the configured character budget.
+//! `HttpFetcher` wraps a shared `reqwest::Client` that does **not** follow
+//! redirects automatically: every hop is validated against the SSRF guard and
+//! followed manually (max 5 hops). The response content type is validated, the
+//! body is decoded using the charset declared by the server (via `encoding_rs`)
+//! and truncated to the configured character budget.
 
 use crate::config::AppConfig;
 use crate::error::AppError;
+use crate::url_safety::is_safe_url;
 use std::time::Duration;
+use url::Url;
+
+/// Maximum number of redirect hops followed for a single fetch.
+const MAX_REDIRECTS: usize = 5;
 
 /// Content types that are safe to interpret as text.
 const TEXT_CONTENT_TYPES: [&str; 5] = [
@@ -19,7 +26,7 @@ const TEXT_CONTENT_TYPES: [&str; 5] = [
 
 /// True when a response with this `Content-Type` may be decoded as text.
 /// A missing header is treated as text (lenient); binary types are rejected.
-fn is_text_content_type(content_type: Option<&str>) -> bool {
+pub fn is_text_content_type(content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return true;
     };
@@ -54,7 +61,7 @@ fn parse_charset(content_type: Option<&str>) -> Option<String> {
 }
 
 /// Decode response bytes to a `String`, honouring the declared charset.
-fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
+pub fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
     if let Some(label) = parse_charset(content_type) {
         if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
             let (decoded, _, _) = encoding.decode(bytes);
@@ -77,29 +84,83 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub struct HttpFetcher {
     client: reqwest::Client,
     max_content_chars: usize,
+    config: AppConfig,
 }
 
 impl HttpFetcher {
     /// Build a fetcher from application configuration
     /// (user agent, request timeout and `max_content_chars`).
+    ///
+    /// The built client never follows redirects on its own; `HttpFetcher`
+    /// validates and follows them manually so every hop passes the SSRF guard.
     pub fn from_config(config: &AppConfig) -> Result<Self, AppError> {
         let client = reqwest::Client::builder()
             .user_agent(config.network.user_agent.clone())
             .timeout(Duration::from_secs(config.network.request_timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AppError::ConfigError(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self {
-            client,
-            max_content_chars: config.safety.max_content_chars,
-        })
+        Ok(Self::new(client, config))
     }
 
-    /// Build a fetcher from an existing client (shared session) and a limit.
-    pub fn new(client: reqwest::Client, max_content_chars: usize) -> Self {
+    /// Build a fetcher from an existing client and the application configuration.
+    ///
+    /// The caller is responsible for building a client with
+    /// `redirect::Policy::none()`; otherwise redirects are followed by `reqwest`
+    /// before the guard can inspect the intermediate hops.
+    pub fn new(client: reqwest::Client, config: &AppConfig) -> Self {
         Self {
             client,
-            max_content_chars,
+            max_content_chars: config.safety.max_content_chars,
+            config: config.clone(),
         }
+    }
+
+    /// Validate and follow redirects manually, returning the final response.
+    ///
+    /// Every hop (including the first request) is checked with
+    /// [`is_safe_url`] before a request is sent. Up to [`MAX_REDIRECTS`]
+    /// redirects are followed; relative `Location` values are resolved with
+    /// [`Url::join`]. A 3xx response without a `Location` header is returned
+    /// as-is so the caller reports it as an HTTP error.
+    async fn send_with_redirects(&self, url: &str) -> Result<reqwest::Response, AppError> {
+        let mut current = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            // Guard every hop before sending anything.
+            is_safe_url(&current, &self.config)?;
+            let response = self.client.get(&current).send().await?;
+            let status = response.status();
+            let is_redirect = matches!(
+                status,
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT
+            );
+            if !is_redirect {
+                return Ok(response);
+            }
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+                return Ok(response);
+            };
+            let location = location.to_str().map_err(|e| {
+                AppError::FetchError(format!("invalid redirect location for {current}: {e}"))
+            })?;
+            let base = Url::parse(&current).map_err(|e| {
+                AppError::FetchError(format!("invalid redirect base URL '{current}': {e}"))
+            })?;
+            let next = base.join(location).map_err(|e| {
+                AppError::FetchError(format!(
+                    "invalid redirect target '{location}' from '{current}': {e}"
+                ))
+            })?;
+            tracing::debug!(from = %current, to = %next, "following redirect");
+            current = next.to_string();
+        }
+        Err(AppError::FetchError(format!(
+            "too many redirects (> {MAX_REDIRECTS}) for {url}"
+        )))
     }
 
     /// Fetch `url` as text.
@@ -109,7 +170,7 @@ impl HttpFetcher {
     /// `max_content_chars` characters.
     pub async fn fetch_text(&self, url: &str) -> Result<String, AppError> {
         tracing::debug!(url, "fetch_text: requesting");
-        let response = self.client.get(url).send().await?;
+        let response = self.send_with_redirects(url).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
@@ -137,11 +198,67 @@ impl HttpFetcher {
         Ok(text)
     }
 
+    /// Fetch `url` as text, returning the decoded body and the declared content type.
+    ///
+    /// Unlike [`HttpFetcher::fetch_text`] the body is **not** truncated here: the
+    /// caller decides how much of the extracted content it wants to keep. Bodies
+    /// larger than `max_bytes` are rejected to avoid unbounded downloads.
+    pub async fn fetch_text_with_type(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Option<String>), AppError> {
+        tracing::debug!(url, max_bytes, "fetch_text_with_type: requesting");
+        let response = self.send_with_redirects(url).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        if !is_text_content_type(content_type.as_deref()) {
+            return Err(AppError::FetchError(format!(
+                "unsupported content-type {:?} for {url}",
+                content_type.as_deref().unwrap_or("(none)")
+            )));
+        }
+        if let Some(length) = response.content_length() {
+            if length as usize > max_bytes {
+                return Err(AppError::FetchError(format!(
+                    "content too large: {length} bytes > {max_bytes} for {url}"
+                )));
+            }
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(AppError::FetchError(format!(
+                "content too large: {} bytes > {max_bytes} for {url}",
+                bytes.len()
+            )));
+        }
+        let text = decode_body(&bytes, content_type.as_deref());
+        tracing::debug!(
+            url,
+            bytes = bytes.len(),
+            chars = text.chars().count(),
+            "fetch_text_with_type: done"
+        );
+        Ok((text, content_type))
+    }
+
+    /// Access the underlying reqwest client (for advanced use cases).
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// Fetch `url` as raw bytes, refusing bodies larger than `max_bytes`.
     /// Used by the cache layer in later tasks.
     pub async fn fetch_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
         tracing::debug!(url, max_bytes, "fetch_bytes: requesting");
-        let response = self.client.get(url).send().await?;
+        let response = self.send_with_redirects(url).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
@@ -252,11 +369,52 @@ mod tests {
     }
 
     fn test_fetcher(max_chars: usize) -> HttpFetcher {
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        config.safety.max_content_chars = max_chars;
+        test_fetcher_with_config(&config)
+    }
+
+    fn test_fetcher_with_config(config: &AppConfig) -> HttpFetcher {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("client builds");
-        HttpFetcher::new(client, max_chars)
+        HttpFetcher::new(client, config)
+    }
+
+    /// One raw HTTP response served by [`spawn_sequence_server`].
+    struct RawResponse {
+        status_line: String,
+        headers: Vec<String>,
+        body: Vec<u8>,
+    }
+
+    /// Serve one response per connection, in order, on a random loopback port.
+    /// Returns the first request URL (`http://addr/page`).
+    fn spawn_sequence_server(responses: Vec<RawResponse>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            for spec in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let mut response = format!("{}\r\nConnection: close\r\n", spec.status_line);
+                for header in &spec.headers {
+                    response.push_str(header);
+                    response.push_str("\r\n");
+                }
+                response.push_str(&format!("Content-Length: {}\r\n\r\n", spec.body.len()));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&spec.body);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/page")
     }
 
     #[tokio::test]
@@ -358,5 +516,95 @@ mod tests {
         let config = AppConfig::default();
         let fetcher = HttpFetcher::from_config(&config).expect("fetcher builds");
         assert_eq!(fetcher.max_content_chars, config.safety.max_content_chars);
+    }
+
+    #[tokio::test]
+    async fn test_direct_fetch_blocks_loopback_without_allow_private() {
+        let config = AppConfig::default();
+        assert!(!config.safety.allow_private_hosts);
+        let fetcher = test_fetcher_with_config(&config);
+        let result = fetcher.fetch_text("http://127.0.0.1:9/").await;
+        match result {
+            Err(AppError::UnsafeURLError(message)) => {
+                assert!(message.contains("loopback"), "got: {message}");
+            }
+            other => panic!("expected UnsafeURLError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_redirect_to_metadata_is_blocked_before_request() {
+        // First hop is a loopback URL (allowed), the redirect target is the
+        // cloud metadata endpoint, which must always be rejected. Only one
+        // response is served, so a second request could never succeed: an
+        // SSRF error proves the guard fired before the redirect was followed.
+        let url = spawn_sequence_server(vec![RawResponse {
+            status_line: "HTTP/1.1 302 Found".to_string(),
+            headers: vec!["Location: http://169.254.169.254/latest/meta-data/".to_string()],
+            body: Vec::new(),
+        }]);
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        let fetcher = test_fetcher_with_config(&config);
+
+        let result = fetcher.fetch_text(&url).await;
+        match result {
+            Err(AppError::UnsafeURLError(message)) => {
+                assert!(message.contains("metadata"), "got: {message}");
+            }
+            other => panic!("expected UnsafeURLError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_follows_two_relative_redirects() {
+        let url = spawn_sequence_server(vec![
+            RawResponse {
+                status_line: "HTTP/1.1 302 Found".to_string(),
+                headers: vec!["Location: /hop2".to_string()],
+                body: Vec::new(),
+            },
+            RawResponse {
+                status_line: "HTTP/1.1 307 Temporary Redirect".to_string(),
+                headers: vec!["Location: hop3".to_string()],
+                body: Vec::new(),
+            },
+            RawResponse {
+                status_line: "HTTP/1.1 200 OK".to_string(),
+                headers: vec!["Content-Type: text/plain; charset=utf-8".to_string()],
+                body: b"final body".to_vec(),
+            },
+        ]);
+
+        let text = test_fetcher(1000)
+            .fetch_text(&url)
+            .await
+            .expect("redirect chain succeeds");
+        assert_eq!(text, "final body");
+    }
+
+    #[tokio::test]
+    async fn test_rejects_too_many_redirects() {
+        let redirect = || RawResponse {
+            status_line: "HTTP/1.1 301 Moved Permanently".to_string(),
+            headers: vec!["Location: /loop".to_string()],
+            body: Vec::new(),
+        };
+        let url = spawn_sequence_server(vec![
+            redirect(),
+            redirect(),
+            redirect(),
+            redirect(),
+            redirect(),
+            redirect(),
+        ]);
+
+        let result = test_fetcher(1000).fetch_text(&url).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("too many redirects"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
     }
 }

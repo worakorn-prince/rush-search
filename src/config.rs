@@ -78,7 +78,7 @@ impl Default for AppConfig {
             log_level: "info".to_string(),
             cache: CacheConfig {
                 cache_dir: PathBuf::from(".rush-cache"),
-                cache_ttl_seconds: 3600,
+                cache_ttl_seconds: 86400,
                 cache_max_size_mb: 500,
             },
             engines: EnginesConfig {
@@ -266,7 +266,7 @@ mod tests {
         let config =
             AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
         assert_eq!(config.log_level, "info");
-        assert_eq!(config.cache.cache_ttl_seconds, 3600);
+        assert_eq!(config.cache.cache_ttl_seconds, 86400);
         assert_eq!(config.cache.cache_max_size_mb, 500);
         assert_eq!(
             config.engines.default_engines,

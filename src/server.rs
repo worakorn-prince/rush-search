@@ -1,11 +1,14 @@
-//! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, and `search` tools.
+//! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`, and `fetch_batch` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
 use crate::aggregator::{Aggregator, AggregatorOptions};
+use crate::cache::Cache;
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::config::AppConfig;
 use crate::engines::EngineRegistry;
+use crate::error::AppError;
+use crate::fetcher::Fetcher;
 use crate::ratelimit::TokenBucket;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, ServerCapabilities, ServerConfig};
@@ -23,24 +26,37 @@ pub struct AppServer {
     started_at: Instant,
     config: AppConfig,
     engine_registry: Arc<EngineRegistry>,
+    cache: Arc<Cache>,
+    fetcher: Arc<Fetcher>,
 }
 
 impl Default for AppServer {
     fn default() -> Self {
-        Self::new(AppConfig::default())
+        // Test-only convenience: production code goes through `AppServer::new`
+        // and propagates construction errors instead of panicking.
+        Self::new(AppConfig::default()).expect("default AppServer is test-only")
     }
 }
 
 impl AppServer {
-    pub fn new(config: AppConfig) -> Self {
+    /// Build the server, propagating configuration/cache/session errors.
+    pub fn new(config: AppConfig) -> Result<Self, AppError> {
         let engine_registry = Arc::new(EngineRegistry::default_pool());
 
-        Self {
+        // Create cache
+        let cache = Arc::new(Cache::new(&config)?);
+
+        // Create fetcher (owns its own redirect-safe HTTP client)
+        let fetcher = Arc::new(Fetcher::new(&config, Arc::clone(&cache))?);
+
+        Ok(Self {
             tool_router: Self::tool_router(),
             started_at: Instant::now(),
             engine_registry,
             config,
-        }
+            cache,
+            fetcher,
+        })
     }
 
     /// Returns a reference to the loaded application configuration.
@@ -51,6 +67,16 @@ impl AppServer {
     /// Returns a reference to the engine registry.
     pub fn engine_registry(&self) -> &EngineRegistry {
         &self.engine_registry
+    }
+
+    /// Returns a reference to the cache.
+    pub fn cache(&self) -> &Cache {
+        &self.cache
+    }
+
+    /// Returns a reference to the fetcher.
+    pub fn fetcher(&self) -> &Fetcher {
+        &self.fetcher
     }
 }
 
@@ -108,6 +134,64 @@ pub struct SearchArgs {
     /// Freshness filter: "วันนี้", "สัปดาห์นี้", "เดือนนี้", "ทั้งหมด".
     #[serde(default)]
     pub freshness: Option<String>,
+}
+
+/// Arguments for the `fetch` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FetchArgs {
+    /// URL to fetch.
+    pub url: String,
+    /// Maximum characters to return (optional, overrides config).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+/// Arguments for the `fetch_batch` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FetchBatchArgs {
+    /// URLs to fetch.
+    pub urls: Vec<String>,
+    /// Maximum characters per URL (optional, overrides config).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+/// Result shape for `fetch` and `fetch_batch` tools.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FetchedPageResult {
+    pub url: String,
+    pub content: String,
+    pub content_type: String,
+    pub title: Option<String>,
+    pub metadata: std::collections::HashMap<String, String>,
+    pub hash: String,
+}
+
+impl From<crate::fetcher::FetchedPage> for FetchedPageResult {
+    fn from(page: crate::fetcher::FetchedPage) -> Self {
+        Self {
+            url: page.url,
+            content: page.content,
+            content_type: page.content_type,
+            title: page.title,
+            metadata: page.metadata,
+            hash: page.hash,
+        }
+    }
+}
+
+/// Serialize a tool result into a successful text `CallToolResult`.
+///
+/// Serialization failures become a JSON-RPC internal error instead of a panic.
+fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
+    let text = serde_json::to_string(value).map_err(|e| {
+        ErrorData::new(
+            rmcp::model::ErrorCode(-32603),
+            format!("failed to serialize tool result: {e}"),
+            None,
+        )
+    })?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 impl From<SearchArgs> for AggregatorOptions {
@@ -178,9 +262,7 @@ impl AppServer {
             name: "rush-search".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&info).unwrap(),
-        )]))
+        json_result(&info)
     }
 
     /// List all available search engines with their descriptions and categories.
@@ -200,9 +282,7 @@ impl AppServer {
             .collect();
 
         let result = EnginesResult { engines };
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&result).unwrap(),
-        )]))
+        json_result(&result)
     }
 
     /// Search across multiple engines with RRF fusion, dedup, and filtering.
@@ -250,9 +330,106 @@ impl AppServer {
             total,
         };
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&response).unwrap(),
-        )]))
+        json_result(&response)
+    }
+
+    /// Fetch a single URL and return extracted content as Markdown.
+    #[tool(
+        name = "fetch",
+        description = "Fetch a single URL and return the extracted main content as Markdown. Applies SSRF guard, reader-mode extraction for HTML, and caching."
+    )]
+    async fn fetch(&self, params: Parameters<FetchArgs>) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+        let url = args.url;
+
+        let page = self
+            .fetcher
+            .fetch_with_limit(&url, args.max_chars)
+            .await
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let result = FetchedPageResult::from(page);
+        json_result(&result)
+    }
+
+    /// Fetch multiple URLs concurrently and return extracted content as Markdown.
+    #[tool(
+        name = "fetch_batch",
+        description = "Fetch multiple URLs concurrently (bounded by max_concurrent_fetch) and return extracted main content as Markdown for each. Applies SSRF guard, reader-mode extraction for HTML, and caching."
+    )]
+    async fn fetch_batch(
+        &self,
+        params: Parameters<FetchBatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+        let urls = args.urls;
+
+        if urls.is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "urls array must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        if urls.len() > 50 {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "maximum 50 URLs allowed per batch".to_string(),
+                None,
+            ));
+        }
+
+        // Override max_chars if provided
+        let results = self
+            .fetcher
+            .fetch_batch_with_limit(&urls, args.max_chars)
+            .await;
+
+        // Convert results to a serializable format that includes errors
+        #[derive(Serialize)]
+        struct FetchBatchResponseItem {
+            url: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content_type: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metadata: Option<std::collections::HashMap<String, String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hash: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        }
+
+        let response: Vec<FetchBatchResponseItem> = urls
+            .into_iter()
+            .zip(results.into_iter())
+            .map(|(url, result)| match result {
+                Ok(page) => FetchBatchResponseItem {
+                    url,
+                    content: Some(page.content),
+                    content_type: Some(page.content_type),
+                    title: page.title,
+                    metadata: Some(page.metadata),
+                    hash: Some(page.hash),
+                    error: None,
+                },
+                Err(e) => FetchBatchResponseItem {
+                    url,
+                    content: None,
+                    content_type: None,
+                    title: None,
+                    metadata: None,
+                    hash: None,
+                    error: Some(e.to_string()),
+                },
+            })
+            .collect();
+
+        json_result(&response)
     }
 }
 
@@ -266,7 +443,8 @@ impl ServerHandler for AppServer {
 
 /// Bootstrap the stdio MCP server with the given configuration.
 pub async fn serve_stdio(config: AppConfig) -> anyhow::Result<()> {
-    let service = AppServer::new(config).serve(stdio()).await?;
+    let server = AppServer::new(config)?;
+    let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
 }

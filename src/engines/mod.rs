@@ -15,6 +15,7 @@ pub use duckduckgo::DuckDuckGoEngine;
 pub use mojeek::MojeekEngine;
 
 use crate::categories::SearchFilters;
+use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::join_all;
@@ -43,11 +44,13 @@ impl EngineRegistry {
 
     /// The default engine pool with DuckDuckGo, Bing, and Mojeek.
     pub fn default_pool() -> Self {
+        let config = AppConfig::default();
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client builds");
-        let fetcher = Arc::new(HttpFetcher::new(client, 100_000));
+        let fetcher = Arc::new(HttpFetcher::new(client, &config));
 
         let engines: Vec<Arc<dyn Engine>> = vec![
             Arc::new(DuckDuckGoEngine::new(Arc::clone(&fetcher))),

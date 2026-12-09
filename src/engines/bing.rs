@@ -134,6 +134,7 @@ impl Engine for BingEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
     use crate::engines::base::SearchResult;
     use crate::httpfetch::HttpFetcher;
     use reqwest::Client;
@@ -144,7 +145,7 @@ mod tests {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("client builds");
-        Arc::new(HttpFetcher::new(client, 100_000))
+        Arc::new(HttpFetcher::new(client, &AppConfig::default()))
     }
 
     #[test]
