@@ -1,4 +1,5 @@
-//! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`, and `fetch_batch` tools.
+//! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
+//! `fetch_batch`, and `research` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
@@ -9,7 +10,11 @@ use crate::config::AppConfig;
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
 use crate::fetcher::Fetcher;
+use crate::formatting::{
+    OutputFormat, SearchResultView, estimate_tokens, format_fetched_page, format_search_results,
+};
 use crate::ratelimit::TokenBucket;
+use crate::research::{ResearchOptions, format_research};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, ServerCapabilities, ServerConfig};
 use rmcp::transport::stdio;
@@ -134,6 +139,9 @@ pub struct SearchArgs {
     /// Freshness filter: "วันนี้", "สัปดาห์นี้", "เดือนนี้", "ทั้งหมด".
     #[serde(default)]
     pub freshness: Option<String>,
+    /// Output format: "json" (default) or "markdown".
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Arguments for the `fetch` tool.
@@ -144,6 +152,9 @@ pub struct FetchArgs {
     /// Maximum characters to return (optional, overrides config).
     #[serde(default)]
     pub max_chars: Option<usize>,
+    /// Output format: "json" (default) or "markdown".
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Arguments for the `fetch_batch` tool.
@@ -154,6 +165,25 @@ pub struct FetchBatchArgs {
     /// Maximum characters per URL (optional, overrides config).
     #[serde(default)]
     pub max_chars: Option<usize>,
+    /// Output format: "json" (default) or "markdown".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Arguments for the `research` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ResearchArgs {
+    /// Search query string.
+    pub query: String,
+    /// Number of pages to fetch (1..=10, default: 5).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    /// Maximum characters per fetched page (optional, overrides config).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// Output format: "markdown" (default) or "json".
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Result shape for `fetch` and `fetch_batch` tools.
@@ -192,6 +222,25 @@ fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
         )
     })?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+/// Wrap a pre-rendered text body into a successful `CallToolResult`.
+fn text_result(text: String) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+/// Map the optional `format` argument to an [`OutputFormat`].
+///
+/// An unparsable value becomes a JSON-RPC invalid-params error (`-32602`).
+fn parse_output_format(
+    raw: Option<&str>,
+    default: OutputFormat,
+) -> Result<OutputFormat, ErrorData> {
+    match raw {
+        None => Ok(default),
+        Some(value) => OutputFormat::parse(value)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32602), e.to_string(), None)),
+    }
 }
 
 impl From<SearchArgs> for AggregatorOptions {
@@ -288,11 +337,12 @@ impl AppServer {
     /// Search across multiple engines with RRF fusion, dedup, and filtering.
     #[tool(
         name = "search",
-        description = "Search multiple engines concurrently, fuse results with RRF, deduplicate, and apply filters. Returns ranked results with engine attribution."
+        description = "Use when you need ranked links plus snippets across multiple engines (RRF fusion, dedup, filters). Returns JSON by default; pass format=\"markdown\" for readable text. Do not use when you need full page content — use `research` or `fetch` instead."
     )]
     async fn search(&self, params: Parameters<SearchArgs>) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
         let query = args.query.clone();
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
 
         // Build aggregator options from search args
         let mut options: AggregatorOptions = args.into();
@@ -323,23 +373,46 @@ impl AppServer {
             })
             .collect();
 
-        let total = items.len();
-        let response = SearchResultResponse {
-            results: items,
-            query,
-            total,
-        };
-
-        json_result(&response)
+        match format {
+            OutputFormat::Json => {
+                let total = items.len();
+                let response = SearchResultResponse {
+                    results: items,
+                    query,
+                    total,
+                };
+                json_result(&response)
+            }
+            OutputFormat::Markdown => {
+                let views: Vec<SearchResultView> = items
+                    .into_iter()
+                    .map(|item| SearchResultView {
+                        title: item.title,
+                        url: item.url,
+                        snippet: item.snippet,
+                        engine: item.engine,
+                        rank: item.rank,
+                        category: item.category,
+                        published: item.published,
+                    })
+                    .collect();
+                text_result(format_search_results(
+                    &query,
+                    &views,
+                    OutputFormat::Markdown,
+                ))
+            }
+        }
     }
 
     /// Fetch a single URL and return extracted content as Markdown.
     #[tool(
         name = "fetch",
-        description = "Fetch a single URL and return the extracted main content as Markdown. Applies SSRF guard, reader-mode extraction for HTML, and caching."
+        description = "Use when you already have one URL and need its extracted main content. Applies SSRF guard, reader-mode extraction for HTML, and caching. Returns JSON by default; pass format=\"markdown\" for readable text. For several URLs use `fetch_batch`; to search-and-fetch use `research`."
     )]
     async fn fetch(&self, params: Parameters<FetchArgs>) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
         let url = args.url;
 
         let page = self
@@ -348,20 +421,28 @@ impl AppServer {
             .await
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
-        let result = FetchedPageResult::from(page);
-        json_result(&result)
+        match format {
+            OutputFormat::Json => {
+                let result = FetchedPageResult::from(page);
+                json_result(&result)
+            }
+            OutputFormat::Markdown => {
+                text_result(format_fetched_page(&page, OutputFormat::Markdown))
+            }
+        }
     }
 
     /// Fetch multiple URLs concurrently and return extracted content as Markdown.
     #[tool(
         name = "fetch_batch",
-        description = "Fetch multiple URLs concurrently (bounded by max_concurrent_fetch) and return extracted main content as Markdown for each. Applies SSRF guard, reader-mode extraction for HTML, and caching."
+        description = "Use when you have several known URLs and need their extracted content in one call (bounded by max_concurrent_fetch, max 50 URLs). Applies SSRF guard, reader-mode extraction for HTML, and caching. Returns a JSON array by default; pass format=\"markdown\" for readable text."
     )]
     async fn fetch_batch(
         &self,
         params: Parameters<FetchBatchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
         let urls = args.urls;
 
         if urls.is_empty() {
@@ -386,50 +467,129 @@ impl AppServer {
             .fetch_batch_with_limit(&urls, args.max_chars)
             .await;
 
-        // Convert results to a serializable format that includes errors
-        #[derive(Serialize)]
-        struct FetchBatchResponseItem {
-            url: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            content: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            content_type: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            title: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            metadata: Option<std::collections::HashMap<String, String>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            hash: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            error: Option<String>,
+        match format {
+            OutputFormat::Markdown => {
+                let mut out = format!("# Fetched {} page(s)\n", urls.len());
+                for (url, result) in urls.iter().zip(results.iter()) {
+                    out.push('\n');
+                    match result {
+                        Ok(page) => {
+                            let heading = page.title.as_deref().unwrap_or(url);
+                            out.push_str(&format!("## {heading}\n\n"));
+                            out.push_str(&format!("URL: {url}\n\n"));
+                            out.push_str(&page.content);
+                            out.push_str(&format!(
+                                "\n\n_content_type: {} · chars: {} · ~{} tokens_\n",
+                                page.content_type,
+                                page.content.chars().count(),
+                                estimate_tokens(&page.content)
+                            ));
+                        }
+                        Err(e) => {
+                            out.push_str(&format!("## {url}\n\nError: {e}\n"));
+                        }
+                    }
+                }
+                text_result(out)
+            }
+            OutputFormat::Json => {
+                // Convert results to a serializable format that includes errors
+                #[derive(Serialize)]
+                struct FetchBatchResponseItem {
+                    url: String,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    content: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    content_type: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    title: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    metadata: Option<std::collections::HashMap<String, String>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    hash: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    error: Option<String>,
+                }
+
+                let response: Vec<FetchBatchResponseItem> = urls
+                    .into_iter()
+                    .zip(results.into_iter())
+                    .map(|(url, result)| match result {
+                        Ok(page) => FetchBatchResponseItem {
+                            url,
+                            content: Some(page.content),
+                            content_type: Some(page.content_type),
+                            title: page.title,
+                            metadata: Some(page.metadata),
+                            hash: Some(page.hash),
+                            error: None,
+                        },
+                        Err(e) => FetchBatchResponseItem {
+                            url,
+                            content: None,
+                            content_type: None,
+                            title: None,
+                            metadata: None,
+                            hash: None,
+                            error: Some(e.to_string()),
+                        },
+                    })
+                    .collect();
+
+                json_result(&response)
+            }
+        }
+    }
+
+    /// Search and fetch the top results' content in one pass.
+    #[tool(
+        name = "research",
+        description = "Use when you want search results AND their full page content in a single call (search + fetch combined). Fetches up to max_results pages (1..=10) and returns markdown by default; pass format=\"json\" for structured data. Do not use when you only need links/snippets (use `search`) or already have a URL (use `fetch`)."
+    )]
+    async fn research(
+        &self,
+        params: Parameters<ResearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.query.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "query must not be empty".to_string(),
+                None,
+            ));
         }
 
-        let response: Vec<FetchBatchResponseItem> = urls
-            .into_iter()
-            .zip(results.into_iter())
-            .map(|(url, result)| match result {
-                Ok(page) => FetchBatchResponseItem {
-                    url,
-                    content: Some(page.content),
-                    content_type: Some(page.content_type),
-                    title: page.title,
-                    metadata: Some(page.metadata),
-                    hash: Some(page.hash),
-                    error: None,
-                },
-                Err(e) => FetchBatchResponseItem {
-                    url,
-                    content: None,
-                    content_type: None,
-                    title: None,
-                    metadata: None,
-                    hash: None,
-                    error: Some(e.to_string()),
-                },
-            })
-            .collect();
+        let max_results = args.max_results.unwrap_or(5);
+        if !(1..=10).contains(&max_results) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                format!("max_results must be between 1 and 10 (got {max_results})"),
+                None,
+            ));
+        }
 
-        json_result(&response)
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Markdown)?;
+
+        let options = AggregatorOptions {
+            max_results,
+            concurrency_limit: self.config.network.max_concurrent_fetch,
+            ..Default::default()
+        };
+        let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
+        let aggregator = Aggregator::new(Arc::clone(&self.engine_registry), rate_limiter, options);
+
+        let research_options = ResearchOptions {
+            max_pages: max_results,
+            max_chars_per_page: args.max_chars,
+        };
+
+        let items =
+            crate::research::research(&aggregator, &self.fetcher, &args.query, &research_options)
+                .await
+                .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        text_result(format_research(&args.query, &items, format))
     }
 }
 
