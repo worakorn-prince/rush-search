@@ -280,7 +280,7 @@ const E2E_ARTICLE: &str = r#"<html>
 </body>
 </html>"#;
 
-const EXPECTED_TOOLS: [&str; 9] = [
+const EXPECTED_TOOLS: [&str; 10] = [
     "ping",
     "server_info",
     "engines",
@@ -290,6 +290,7 @@ const EXPECTED_TOOLS: [&str; 9] = [
     "research",
     "cache_search",
     "extract_structured",
+    "compare",
 ];
 
 #[test]

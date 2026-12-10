@@ -1,5 +1,5 @@
 //! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
-//! `fetch_batch`, `research`, `cache_search`, and `extract_structured` tools.
+//! `fetch_batch`, `research`, `cache_search`, `extract_structured`, and `compare` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
@@ -9,6 +9,7 @@ use crate::cache_search::{
     CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached,
 };
 use crate::categories::{SearchCategory, SearchFilters};
+use crate::compare::{CompareOptions, compare, format_compare};
 use crate::config::AppConfig;
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
@@ -208,6 +209,19 @@ pub struct CacheSearchArgs {
 pub struct ExtractStructuredArgs {
     /// URL of the HTML page to inspect.
     pub url: String,
+    /// Output format: "json" (default) or "markdown".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Arguments for the `compare` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CompareArgs {
+    /// URLs to compare (2..=10).
+    pub urls: Vec<String>,
+    /// Maximum characters per URL (optional, overrides config).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
     /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
@@ -735,6 +749,55 @@ impl AppServer {
             OutputFormat::Markdown => {
                 text_result(crate::structured::format_structured(&data, format))
             }
+        }
+    }
+
+    /// Fetch 2–10 URLs and compare their content.
+    #[tool(
+        name = "compare",
+        description = "Use when you need to compare several pages (2–10 URLs) and see how similar or different their content is: per-page size, pairwise Jaccard similarity, terms shared by every page, and terms unique to each page. This is a lexical comparison, not an AI summary. For a single page's content use `fetch`."
+    )]
+    async fn compare(&self, params: Parameters<CompareArgs>) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if !(2..=10).contains(&args.urls.len()) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                format!(
+                    "urls must contain between 2 and 10 entries (got {})",
+                    args.urls.len()
+                ),
+                None,
+            ));
+        }
+
+        if args.urls.iter().any(|url| url.trim().is_empty()) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "urls must not contain empty entries".to_string(),
+                None,
+            ));
+        }
+
+        if let Some(max_chars) = args.max_chars {
+            if max_chars < 1 {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    format!("max_chars must be at least 1 (got {max_chars})"),
+                    None,
+                ));
+            }
+        }
+
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
+        let options = CompareOptions {
+            max_chars: args.max_chars,
+        };
+        let report = compare(&self.fetcher, &args.urls, &options).await;
+
+        match format {
+            OutputFormat::Json => json_result(&report),
+            OutputFormat::Markdown => text_result(format_compare(&report, format)),
         }
     }
 }
