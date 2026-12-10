@@ -495,7 +495,7 @@ MCP Client → MCP Server (stdio) → Tool Layer
     → Formatting layer (JSON / Markdown, truncation, token estimate)
 ```
 
-See `docs/architecture.md` for the full design.
+See the Architecture overview above for the full design.
 
 ## Known limitations (MVP)
 

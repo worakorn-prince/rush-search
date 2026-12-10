@@ -36,3 +36,6 @@ __pycache__/
 
 # OS junk
 .DS_Store
+
+# Local-only design document (not published to GitHub)
+docs/architecture.md
