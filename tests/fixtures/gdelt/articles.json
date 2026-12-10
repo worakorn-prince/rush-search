@@ -1,0 +1,46 @@
+{
+  "articles": [
+    {
+      "url": "https://www.bbc.co.uk/news/tech-12345678",
+      "url_mobile": "https://www.bbc.co.uk/news/tech-12345678",
+      "title": "Rust adoption grows in systems programming",
+      "seendate": "20240115T093000Z",
+      "domain": "bbc.co.uk",
+      "language": "English",
+      "sourcelang": "English",
+      "tone": 2.54321
+    },
+    {
+      "url": "https://www.thairath.co.th/news/987654",
+      "title": "การค้นหาข้อมูลด้วยปัญญาประดิษฐ์เติบโตต่อเนื่อง",
+      "seendate": "20240201T120000Z",
+      "domain": "thairath.co.th",
+      "language": "Thai",
+      "sourcelang": "Thai",
+      "tone": 1.25
+    },
+    {
+      "url": "https://example.com/science/sleep-memory",
+      "title": "Study links sleep and memory",
+      "language": "English"
+    },
+    {
+      "url": "https://example.com/markets/steady",
+      "title": "Markets steady amid uncertainty",
+      "seendate": "not-a-real-date",
+      "domain": "example.com"
+    },
+    {
+      "url": "https://example.com/no-title-story",
+      "seendate": "20240202T080000Z",
+      "domain": "example.com",
+      "language": "English"
+    },
+    {
+      "title": "A headline without a URL",
+      "seendate": "20240203T080000Z",
+      "domain": "example.com",
+      "language": "English"
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "total": 5,
+  "skip": 0,
+  "limit": 10,
+  "data": [
+    {
+      "paperId": "aaa111",
+      "title": "Deep Learning for Memory-Safe Systems",
+      "abstract": "We present a deep learning approach to memory safety.\n\n   Our method combines   borrow checking and ownership.\nIt is evaluated on large codebases.",
+      "url": "https://www.semanticscholar.org/paper/aaa111",
+      "year": 2023,
+      "externalIds": {
+        "DOI": "10.1000/s2.study.1",
+        "ArXiv": "2301.00001"
+      },
+      "openAccessPdf": {
+        "url": "https://arxiv.org/pdf/2301.00001",
+        "status": "GREEN"
+      },
+      "tldr": {
+        "model": "tldr",
+        "text": "A deep learning approach to memory safety."
+      }
+    },
+    {
+      "paperId": "bbb222",
+      "title": "A Survey of Garbage-Free Memory Management",
+      "abstract": null,
+      "url": "https://www.semanticscholar.org/paper/bbb222",
+      "year": 2020,
+      "externalIds": {
+        "DOI": "10.1000/s2.study.2"
+      },
+      "openAccessPdf": null,
+      "tldr": {
+        "model": "tldr",
+        "text": "A survey of garbage-free memory management techniques."
+      }
+    },
+    {
+      "paperId": "ccc333",
+      "title": "Verified Compilers for Safe Languages",
+      "abstract": "This paper presents a comprehensive survey of verification techniques for compilers targeting memory-safe languages, covering formal semantics, proof assistants, and large-scale empirical evaluations across several language ecosystems and compiler backends. We compare approaches based on typed intermediate representations, capability systems, and region inference, and we discuss the trade-offs between verification strength, developer ergonomics, and compile-time cost in production toolchains used by operating system and embedded software teams around the world today.",
+      "year": null,
+      "externalIds": {
+        "DOI": "10.1000/s2.study.3"
+      }
+    },
+    {
+      "paperId": "ddd444",
+      "abstract": "This entry has no title and must be skipped.",
+      "url": "https://www.semanticscholar.org/paper/ddd444",
+      "year": 2022
+    },
+    {
+      "paperId": "eee555",
+      "title": "A Title Without Any URL Source",
+      "abstract": "This entry has neither a PDF URL, a canonical URL, nor a DOI and must be skipped.",
+      "year": 2019
+    }
+  ]
+}

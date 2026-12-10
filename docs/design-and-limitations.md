@@ -146,6 +146,8 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED` and
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex
   and PubMed are public APIs without keys, and GitHub is queried anonymously.
+  Semantic Scholar and GDELT are likewise keyless best-effort endpoints and
+  may be rate-limited or throttled by their providers.
 - **GitHub rate limits without auth**: the `github` engine calls the public
   search API unauthenticated, which GitHub throttles aggressively (roughly 10
   requests/minute per IP). Expect empty results or HTTP 403 under load until a

@@ -9,10 +9,12 @@ pub mod base;
 pub mod bing;
 pub mod crossref;
 pub mod duckduckgo;
+pub mod gdelt;
 pub mod github;
 pub mod mojeek;
 pub mod openalex;
 pub mod pubmed;
+pub mod semanticscholar;
 pub mod wikipedia;
 
 pub use arxiv::ArxivEngine;
@@ -20,10 +22,12 @@ pub use base::{Engine, SearchResult, normalize_url};
 pub use bing::BingEngine;
 pub use crossref::CrossrefEngine;
 pub use duckduckgo::DuckDuckGoEngine;
+pub use gdelt::GdeltEngine;
 pub use github::GitHubEngine;
 pub use mojeek::MojeekEngine;
 pub use openalex::OpenAlexEngine;
 pub use pubmed::PubMedEngine;
+pub use semanticscholar::SemanticScholarEngine;
 pub use wikipedia::WikipediaEngine;
 
 use crate::categories::SearchFilters;
@@ -56,8 +60,8 @@ impl EngineRegistry {
     }
 
     /// The default engine pool: DuckDuckGo, Bing, Mojeek (web), Wikipedia
-    /// (reference), arXiv / Crossref / OpenAlex / PubMed (academic), and
-    /// GitHub (code).
+    /// (reference), arXiv / Crossref / OpenAlex / PubMed / Semantic Scholar
+    /// (academic), GitHub (code), and GDELT (news).
     pub fn default_pool() -> Self {
         let config = AppConfig::default();
         let client = Client::builder()
@@ -81,6 +85,8 @@ impl EngineRegistry {
                 Arc::clone(&fetcher),
                 Arc::clone(&keystore),
             )),
+            Arc::new(SemanticScholarEngine::new(Arc::clone(&fetcher))),
+            Arc::new(GdeltEngine::new(Arc::clone(&fetcher))),
         ];
 
         Self { engines }
@@ -323,7 +329,7 @@ mod tests {
     fn test_default_pool_contains_expected_engines() {
         let registry = EngineRegistry::default_pool();
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 9);
+        assert_eq!(registry.len(), 11);
         assert_eq!(
             registry.list(),
             vec![
@@ -335,7 +341,9 @@ mod tests {
                 "crossref",
                 "openalex",
                 "pubmed",
-                "github"
+                "github",
+                "semanticscholar",
+                "gdelt"
             ]
         );
         assert!(registry.get("duckduckgo").is_some());
@@ -347,6 +355,8 @@ mod tests {
         assert!(registry.get("openalex").is_some());
         assert!(registry.get("pubmed").is_some());
         assert!(registry.get("github").is_some());
+        assert!(registry.get("semanticscholar").is_some());
+        assert!(registry.get("gdelt").is_some());
         assert!(registry.get("nonexistent").is_none());
     }
 

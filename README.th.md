@@ -10,14 +10,15 @@ Protocol (MCP).
 
 No API keys are required: it talks to public search engines, extracts the main
 content of pages, and caches results locally. It currently exposes 14 tools
-backed by 9 engines: duckduckgo, bing, mojeek, wikipedia, arxiv, crossref,
-openalex, pubmed, and github.
+backed by 11 engines: duckduckgo, bing, mojeek, wikipedia, arxiv, crossref,
+openalex, pubmed, github, semanticscholar, and gdelt.
 
 ## Features (MVP)
 
 - **Search**: concurrent fan-out to DuckDuckGo, Bing and Mojeek (web),
-  Wikipedia (reference), arXiv, Crossref, OpenAlex and PubMed (academic), and
-  GitHub (code), fused with Reciprocal Rank Fusion (RRF), deduplicated,
+  Wikipedia (reference), arXiv, Crossref, OpenAlex, PubMed and Semantic
+  Scholar (academic), GitHub (code), and GDELT (news), fused with Reciprocal
+  Rank Fusion (RRF), deduplicated,
   filtered, and attributed per engine. Circuit breaker + fallback-engine rescue
   when a primary engine fails.
 - **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
@@ -314,11 +315,12 @@ Tool argument notes:
   call only. Default output format is `markdown` (use `format=json` for JSON).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
-  `other`. The default pool covers four category groups: DuckDuckGo, Bing and
+  `other`. The default pool covers five category groups: DuckDuckGo, Bing and
   Mojeek tag every result as `web`; Wikipedia tags its results as `reference`;
-  arXiv, Crossref, OpenAlex and PubMed tag theirs as `academic`; and GitHub
-  tags its results as `code`. Filtering on a category no engine produces (for
-  example `news`) returns no results.
+  arXiv, Crossref, OpenAlex, PubMed and Semantic Scholar tag theirs as
+  `academic`; GitHub tags its results as `code`; and GDELT tags its results
+  as `news`. Filtering on a category no engine produces (for example
+  `finance`) returns no results.
 - `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
   (anything else is treated as `"ทั้งหมด"` / all).
 - `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value
@@ -521,6 +523,8 @@ See the Architecture overview above for the full design.
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex
   and PubMed are public APIs without keys, and GitHub is queried anonymously.
+  Semantic Scholar and GDELT are likewise keyless best-effort endpoints and
+  may be rate-limited or throttled by their providers.
 - **GitHub rate limits without auth**: the `github` engine calls the public
   search API unauthenticated, which GitHub throttles aggressively (roughly 10
   requests/minute per IP). Expect empty results or HTTP 403 under load until a

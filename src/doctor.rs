@@ -476,7 +476,7 @@ mod tests {
 
         let engines_check = check_by_name(&report, "engines");
         assert_eq!(engines_check.status, CheckStatus::Pass);
-        assert!(engines_check.message.contains("9 engine(s)"));
+        assert!(engines_check.message.contains("11 engine(s)"));
         assert!(engines_check.message.contains("duckduckgo"));
 
         assert_eq!(check_by_name(&report, "browser").status, CheckStatus::Pass);
@@ -650,7 +650,7 @@ mod tests {
 
         let check = check_engines(&EngineRegistry::default_pool());
         assert_eq!(check.status, CheckStatus::Pass);
-        assert!(check.message.contains("9 engine(s)"));
+        assert!(check.message.contains("11 engine(s)"));
         assert!(check.message.contains("duckduckgo"));
         assert!(check.message.contains("github"));
     }

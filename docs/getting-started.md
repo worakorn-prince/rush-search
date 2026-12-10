@@ -357,11 +357,13 @@ Tool argument notes:
   call only. Default output format is `markdown` (use `format=json` for JSON).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
-  `other`. The default pool covers four category groups: DuckDuckGo, Bing and
+  `other`. The default pool covers five category groups: DuckDuckGo, Bing and
   Mojeek tag every result as `web`; Wikipedia tags its results as `reference`;
-  arXiv, Crossref, OpenAlex and PubMed tag theirs as `academic`; and GitHub
-  tags its results as `code`. Filtering on a category no engine produces (for
-  example `news`) returns no results.
+  arXiv, Crossref, OpenAlex, PubMed and Semantic Scholar tag theirs as
+  `academic`; GitHub tags its results as `code`; and GDELT tags its results
+  as `news`. Filtering on a category no engine produces (for example
+  `finance`) returns no results. Semantic Scholar and GDELT are keyless
+  best-effort endpoints and may be rate-limited by their providers.
 - `freshness` accepts `"วันนี้"` (today), `"สัปดาห์นี้"` (this week),
   `"เดือนนี้"` (this month), `"ทั้งหมด"` (all); anything else is treated
   as `"ทั้งหมด"` / all.

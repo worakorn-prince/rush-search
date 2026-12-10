@@ -24,14 +24,14 @@
 | | |
 |---|---|
 | **Tools** | 14 |
-| **Engines** | 9 — duckduckgo, bing, mojeek, wikipedia, arxiv, crossref, openalex, pubmed, github |
+| **Engines** | 11 — duckduckgo, bing, mojeek, wikipedia, arxiv, crossref, openalex, pubmed, github, semanticscholar, gdelt |
 | **API key** | Not required for the core tools |
 | **Cache** | SQLite + FTS5, stored locally |
 | **Transport** | stdio (JSON-RPC on stdin/stdout; logs go to stderr only) |
 
 ## 🧭 What it does
 
-- **Search** — 9 engines concurrently (web, reference, academic, code), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
+- **Search** — 11 engines concurrently (web, reference, academic, code, news), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
 - **Fetch** — a single URL or a batch of up to 50 URLs behind an SSRF guard with manually validated redirects, reader-mode extraction, and SQLite caching (optional browser fallback for JavaScript pages).
 - **Research** — search, then fetch the full extracted content of the top results in one call.
 - **Ask** — summarize the top fetched pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
@@ -124,7 +124,7 @@ A `pong` reply means the installation works.
 |------|---------|
 | `ping` | Connectivity check; returns `pong`, optional `echo`, and `uptime_ms`. |
 | `server_info` | Server identity: name and version. |
-| `engines` | List the 9 registered engines with their categories. |
+| `engines` | List the 11 registered engines with their categories. |
 | `search` | Multi-engine search with RRF fusion, dedup, and category/domain/text/freshness filtering. |
 | `fetch` | Fetch one URL: SSRF guard → cache → HTTP → reader-mode extraction → cache. |
 | `fetch_batch` | Fetch up to 50 URLs concurrently; per-URL content or error. |
@@ -161,6 +161,7 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 > - **PDF/DOCX extraction is basic** — only the embedded text layer is read; scanned PDFs have no OCR support.
 > - **FTS5 does not segment Thai text written without spaces** — whitespace tokenization means contiguous Thai words are indexed as one long token, so per-word `cache_search` queries can miss.
 > - **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
+> - **Semantic Scholar and GDELT are keyless best-effort** — both are queried without API keys and may be rate-limited or throttled by their providers; expect occasional empty results or HTTP 429s from these two engines under load.
 
 Full limitations, design, and pipeline notes:
 [docs/design-and-limitations.md](docs/design-and-limitations.md).

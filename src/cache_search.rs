@@ -2,16 +2,23 @@
 //!
 //! The cache layer already knows how to run an FTS5 `MATCH` query; this module
 //! maps those rows into a compact, serializable result item (with a whitespace
-//! collapsed snippet) and renders them as JSON or Markdown.
+//! collapsed, keyword-in-context snippet) and renders them as JSON or Markdown.
 
 use crate::cache::{Cache, CachedPage};
 use crate::error::AppError;
 use crate::formatting::{OutputFormat, estimate_tokens};
+use crate::thai::{has_thai, loose_form, word_tokens};
 use serde::Serialize;
 use std::sync::Arc;
 
 /// Maximum number of characters kept in a result snippet.
 const SNIPPET_MAX_CHARS: usize = 300;
+
+/// Characters kept before the first query-token match in a long snippet.
+const SNIPPET_BEFORE_CHARS: usize = 120;
+
+/// Characters kept after the first query-token match in a long snippet.
+const SNIPPET_AFTER_CHARS: usize = 180;
 
 /// Options controlling a cache search.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +66,10 @@ pub fn search_cached(
     options: &CacheSearchOptions,
 ) -> Result<Vec<CacheSearchItem>, AppError> {
     let pages = cache.search_pages_fts(query, options.limit)?;
-    Ok(pages.into_iter().map(item_from_page).collect())
+    Ok(pages
+        .into_iter()
+        .map(|page| item_from_page(page, query))
+        .collect())
 }
 
 /// Async wrapper around [`search_cached`].
@@ -69,12 +79,15 @@ pub async fn search_cached_async(
     options: &CacheSearchOptions,
 ) -> Result<Vec<CacheSearchItem>, AppError> {
     let pages = cache.search_pages_fts_async(query, options.limit).await?;
-    Ok(pages.into_iter().map(item_from_page).collect())
+    Ok(pages
+        .into_iter()
+        .map(|page| item_from_page(page, query))
+        .collect())
 }
 
-fn item_from_page(page: CachedPage) -> CacheSearchItem {
+fn item_from_page(page: CachedPage, query: &str) -> CacheSearchItem {
     CacheSearchItem {
-        snippet: snippet_from_content(&page.content),
+        snippet: snippet_from_content(&page.content, query),
         url: page.url,
         title: page.title,
         content_type: page.content_type,
@@ -84,12 +97,8 @@ fn item_from_page(page: CachedPage) -> CacheSearchItem {
     }
 }
 
-/// Collapse all whitespace runs into single spaces and truncate the result to
-/// [`SNIPPET_MAX_CHARS`] characters (appending `…` when truncated).
-///
-/// Truncation is character-based, so multi-byte text (Thai, emoji) never lands
-/// on a byte boundary and cannot panic.
-fn snippet_from_content(content: &str) -> String {
+/// Collapse all whitespace runs into single spaces and trim the ends.
+fn collapse_content_whitespace(content: &str) -> String {
     let mut collapsed = String::new();
     let mut previous_was_space = false;
 
@@ -109,12 +118,153 @@ fn snippet_from_content(content: &str) -> String {
         collapsed.pop();
     }
 
-    if collapsed.chars().count() <= SNIPPET_MAX_CHARS {
+    collapsed
+}
+
+/// Derive snippet search tokens from `query` the same way the FTS matcher in
+/// `cache.rs` derives its terms: whitespace chunks containing Thai are
+/// segmented with [`word_tokens`], other chunks are lowercased with FTS5
+/// operator characters removed.
+fn query_snippet_tokens(query: &str) -> Vec<String> {
+    fn strip_fts_operators(text: &str) -> String {
+        text.chars()
+            .filter(|c| !matches!(c, '"' | '(' | ')' | '*' | ':' | '^'))
+            .collect()
+    }
+
+    let mut tokens = Vec::new();
+    for chunk in query.split_whitespace() {
+        if has_thai(chunk) {
+            for token in word_tokens(chunk) {
+                let cleaned = strip_fts_operators(&token);
+                if !cleaned.is_empty() {
+                    tokens.push(cleaned);
+                }
+            }
+        } else {
+            let cleaned = strip_fts_operators(&chunk.to_lowercase());
+            if !cleaned.is_empty() {
+                tokens.push(cleaned);
+            }
+        }
+    }
+    tokens
+}
+
+/// Map every source character to its comparable form: lowercase, or the
+/// tone-tolerant [`loose_form`] when `loose` is set. Each produced character
+/// keeps the index of the source character it came from, so a match in the
+/// mapped text converts back to a span of the original content even when
+/// tone marks vanish in the loose form.
+fn mapped_chars(chars: &[char], loose: bool) -> Vec<(char, usize)> {
+    let mut out: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+    for (index, ch) in chars.iter().enumerate() {
+        if loose {
+            for mapped in loose_form(&ch.to_string()).chars() {
+                out.push((mapped, index));
+            }
+        } else {
+            for mapped in ch.to_lowercase() {
+                out.push((mapped, index));
+            }
+        }
+    }
+    out
+}
+
+/// Find the first occurrence of `token` among the mapped characters and
+/// return its `(start, end)` char-index span in the original content.
+fn find_token_span(mapped: &[(char, usize)], token: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = token.chars().collect();
+    if needle.is_empty() || mapped.len() < needle.len() {
+        return None;
+    }
+    for start in 0..=(mapped.len() - needle.len()) {
+        if mapped[start..start + needle.len()]
+            .iter()
+            .zip(&needle)
+            .all(|((mapped_char, _), needle_char)| mapped_char == needle_char)
+        {
+            let span_start = mapped[start].1;
+            let span_end = mapped[start + needle.len() - 1].1 + 1;
+            return Some((span_start, span_end));
+        }
+    }
+    None
+}
+
+/// Earliest span of any token in `tokens` within `chars`, searched
+/// case-insensitively or, when `loose`, in the tone-tolerant loose form.
+fn find_first_span(chars: &[char], tokens: &[String], loose: bool) -> Option<(usize, usize)> {
+    if tokens.is_empty() || chars.is_empty() {
+        return None;
+    }
+    let mapped = mapped_chars(chars, loose);
+    let mut best: Option<(usize, usize)> = None;
+    for token in tokens {
+        let needle = if loose {
+            loose_form(token)
+        } else {
+            token.clone()
+        };
+        if let Some(span) = find_token_span(&mapped, &needle) {
+            if best.is_none_or(|current| span.0 < current.0) {
+                best = Some(span);
+            }
+        }
+    }
+    best
+}
+
+/// Build a snippet from `content`: whitespace collapsed, then, for long
+/// content, a window around the first place a query token appears
+/// ([`SNIPPET_BEFORE_CHARS`] characters before it and
+/// [`SNIPPET_AFTER_CHARS`] after it, with `…` on each side that was cut).
+/// The search is case-insensitive and, for Thai queries, retries with the
+/// tone-tolerant loose form when the exact form is not found. When no token
+/// matches, the first [`SNIPPET_MAX_CHARS`] characters are kept, as before.
+///
+/// All cutting happens on `char` indices, so multi-byte text (Thai, emoji)
+/// never lands on a byte boundary and cannot panic.
+fn snippet_from_content(content: &str, query: &str) -> String {
+    let collapsed = collapse_content_whitespace(content);
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= SNIPPET_MAX_CHARS {
         return collapsed;
     }
 
-    let mut out: String = collapsed.chars().take(SNIPPET_MAX_CHARS).collect();
-    out.push('…');
+    let tokens = query_snippet_tokens(query);
+    let span = find_first_span(&chars, &tokens, false).or_else(|| {
+        if has_thai(query) {
+            find_first_span(&chars, &tokens, true)
+        } else {
+            None
+        }
+    });
+
+    let Some((match_start, match_end)) = span else {
+        let mut out: String = chars.iter().take(SNIPPET_MAX_CHARS).collect();
+        out.push('…');
+        return out;
+    };
+
+    let mut start = match_start.saturating_sub(SNIPPET_BEFORE_CHARS);
+    while start < match_start && chars[start] == ' ' {
+        start += 1;
+    }
+    let mut end = (match_end + SNIPPET_AFTER_CHARS).min(chars.len());
+    while end > match_end && chars[end - 1] == ' ' {
+        end -= 1;
+    }
+
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
     out
 }
 
@@ -195,7 +345,7 @@ mod tests {
 
     #[test]
     fn test_snippet_short_content_unchanged() {
-        let snippet = snippet_from_content("hello   world\n\tagain  ");
+        let snippet = snippet_from_content("hello   world\n\tagain  ", "");
         assert_eq!(snippet, "hello world again");
         assert!(!snippet.ends_with(' '), "snippet: {snippet:?}");
     }
@@ -206,7 +356,7 @@ mod tests {
         content.push('😀');
         content.push_str(" tail");
 
-        let snippet = snippet_from_content(&content);
+        let snippet = snippet_from_content(&content, "missing-term");
 
         assert!(snippet.ends_with('…'), "snippet: {snippet}");
         assert_eq!(snippet.chars().count(), SNIPPET_MAX_CHARS + 1);
@@ -214,6 +364,101 @@ mod tests {
         assert!(
             content.starts_with(&body),
             "truncated text must be a prefix of the collapsed content"
+        );
+    }
+
+    #[test]
+    fn test_snippet_windows_around_middle_keyword() {
+        let content = format!("{} needle {}", "a".repeat(200), "b".repeat(200));
+        let snippet = snippet_from_content(&content, "NEEDLE");
+
+        assert!(
+            snippet.starts_with('…'),
+            "windowed snippet should mark the cut head: {snippet}"
+        );
+        assert!(
+            snippet.ends_with('…'),
+            "windowed snippet should mark the cut tail: {snippet}"
+        );
+        assert!(
+            snippet.contains("needle"),
+            "snippet should contain the keyword (case-insensitive): {snippet}"
+        );
+        assert!(
+            snippet.chars().count() < content.chars().count(),
+            "snippet should be shorter than the full content: {snippet}"
+        );
+    }
+
+    #[test]
+    fn test_snippet_thai_loose_tone_finds_keyword() {
+        let content = format!("{}ติดตั้งโปรแกรม{}", "ก".repeat(200), "ข".repeat(200));
+        // `ติดตัง` drops the tone mark of the content word `ติดตั้ง`.
+        let snippet = snippet_from_content(&content, "ติดตัง");
+
+        assert!(
+            snippet.starts_with('…'),
+            "windowed snippet should mark the cut head: {snippet}"
+        );
+        assert!(
+            snippet.contains("ติดตั้ง"),
+            "loose-form match should window the original word: {snippet}"
+        );
+        assert!(
+            snippet.contains("โปรแกรม"),
+            "snippet should include the following word: {snippet}"
+        );
+    }
+
+    #[test]
+    fn test_snippet_falls_back_when_keyword_missing() {
+        let content = "a".repeat(400);
+        let snippet = snippet_from_content(&content, "needle");
+
+        assert!(snippet.starts_with('a'), "snippet: {snippet}");
+        assert!(snippet.ends_with('…'), "snippet: {snippet}");
+        assert_eq!(snippet.chars().count(), SNIPPET_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn test_snippet_short_and_empty_content_do_not_panic() {
+        assert_eq!(snippet_from_content("", "needle"), "");
+        assert_eq!(snippet_from_content("   \n\t ", "needle"), "");
+        assert_eq!(
+            snippet_from_content("short needle text", "needle"),
+            "short needle text"
+        );
+        assert_eq!(
+            snippet_from_content("😀 needle 😀", "needle"),
+            "😀 needle 😀"
+        );
+
+        let long_emoji = format!("{}needle{}", "😀".repeat(200), "😀".repeat(200));
+        let snippet = snippet_from_content(&long_emoji, "needle");
+        assert!(snippet.contains("needle"), "snippet: {snippet}");
+    }
+
+    #[test]
+    fn test_search_cached_snippet_windows_around_keyword() {
+        let (config, _temp) = test_config();
+        let cache = Cache::new(&config).unwrap();
+
+        let content = format!("{} zorblax {}", "a".repeat(200), "b".repeat(200));
+        cache
+            .put_page(&make_page("https://example.com/deep", &content, "Deep"))
+            .unwrap();
+
+        let items = search_cached(&cache, "zorblax", &CacheSearchOptions::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].snippet.contains("zorblax"),
+            "snippet: {}",
+            items[0].snippet
+        );
+        assert!(
+            items[0].snippet.starts_with('…'),
+            "snippet should be windowed around the keyword: {}",
+            items[0].snippet
         );
     }
 
