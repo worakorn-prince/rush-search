@@ -4,6 +4,7 @@
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
+use crate::agent::{Backend, format_answer, parse_backend, summarize};
 use crate::aggregator::{Aggregator, AggregatorOptions};
 use crate::cache::Cache;
 use crate::cache_search::{
@@ -16,11 +17,12 @@ use crate::documents::{ReadDocOptions, format_read_doc, read_doc};
 use crate::download::{DownloadOptions, download as download_file};
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
-use crate::fetcher::Fetcher;
+use crate::fetcher::{FetchedPage, Fetcher};
 use crate::formatting::{
     OutputFormat, SearchResultView, estimate_tokens, format_fetched_page, format_search_results,
 };
 use crate::httpfetch::HttpFetcher;
+use crate::keystore::Keystore;
 use crate::paper_graph::{
     Direction, PaperGraphOptions, fetch_paper_graph, format_paper_graph, resolve_identifier,
 };
@@ -45,6 +47,7 @@ pub struct AppServer {
     engine_registry: Arc<EngineRegistry>,
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
+    keystore: Arc<Keystore>,
 }
 
 impl Default for AppServer {
@@ -77,9 +80,10 @@ impl AppServer {
             tool_router: Self::tool_router(),
             started_at: Instant::now(),
             engine_registry,
-            config,
+            config: config.clone(),
             cache,
             fetcher,
+            keystore: Arc::new(Keystore::new(config.keystore.path.clone())),
         })
     }
 
@@ -101,6 +105,11 @@ impl AppServer {
     /// Returns a reference to the fetcher.
     pub fn fetcher(&self) -> &Fetcher {
         &self.fetcher
+    }
+
+    /// Returns a reference to the keystore.
+    pub fn keystore(&self) -> &Keystore {
+        &self.keystore
     }
 }
 
@@ -266,6 +275,34 @@ pub struct ReadDocArgs {
     /// Output format: "json" or "markdown" (default markdown).
     #[serde(default)]
     pub format: Option<String>,
+}
+
+/// Arguments for the `ask` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AskArgs {
+    /// Search query string.
+    pub query: String,
+    /// Maximum number of pages to summarize (1..=5, default: 3).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+    /// Output format: "markdown" (default) or "json".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// One source cited in an `ask` answer.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AskSource {
+    pub title: String,
+    pub url: String,
+}
+
+/// Structured JSON result for `ask`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AskResult {
+    pub query: String,
+    pub answer: String,
+    pub sources: Vec<AskSource>,
 }
 
 /// Arguments for the `paper_graph` tool.
@@ -1024,6 +1061,116 @@ impl AppServer {
         match format {
             OutputFormat::Json => json_result(&graph),
             OutputFormat::Markdown => text_result(format_paper_graph(&graph, format)),
+        }
+    }
+
+    /// Summarize search results with citations via the configured agent backend.
+    #[tool(
+        name = "ask",
+        description = "Use when you want a concise summary with source citations. Requires an agent backend (RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex) and an API key or CLI tool. Returns Markdown by default; pass format=\"json\" for structured output. For raw search results use `search` or `research`."
+    )]
+    async fn ask(&self, params: Parameters<AskArgs>) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.query.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "query must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        let max_results = args.max_results.unwrap_or(3);
+        if !(1..=5).contains(&max_results) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                format!("max_results must be between 1 and 5 (got {max_results})"),
+                None,
+            ));
+        }
+
+        let format = match args.format.as_deref() {
+            None | Some("") => OutputFormat::Markdown,
+            Some("markdown") => OutputFormat::Markdown,
+            Some("json") => OutputFormat::Json,
+            Some(other) => {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    format!("unknown format '{other}': expected 'markdown' or 'json'"),
+                    None,
+                ));
+            }
+        };
+
+        // Validate the backend before any search, so an off backend never hits an engine.
+        let backend = match parse_backend(&self.config.agent.agent_backend) {
+            Ok(b) => b,
+            Err(_) => {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32603),
+                    "agent backend is off; set RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex"
+                        .to_string(),
+                    None,
+                ));
+            }
+        };
+        if backend == Backend::Off {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32603),
+                "agent backend is off; set RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex"
+                    .to_string(),
+                None,
+            ));
+        }
+
+        let options = AggregatorOptions {
+            max_results,
+            concurrency_limit: self.config.network.max_concurrent_fetch,
+            ..Default::default()
+        };
+        let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
+        let aggregator = Aggregator::new(Arc::clone(&self.engine_registry), rate_limiter, options);
+
+        let search_results = aggregator
+            .search(&args.query)
+            .await
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let limited: Vec<_> = search_results.into_iter().take(max_results).collect();
+        let mut pages: Vec<FetchedPage> = Vec::new();
+        if !limited.is_empty() {
+            let urls: Vec<String> = limited.iter().map(|r| r.url.clone()).collect();
+            let fetched = self.fetcher.fetch_batch_with_limit(&urls, None).await;
+            pages.extend(fetched.into_iter().filter_map(|r| r.ok()));
+        }
+
+        let http = HttpFetcher::from_config(&self.config)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+        let answer = summarize(&http, &self.config, &self.keystore, &args.query, &pages)
+            .await
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        match format {
+            OutputFormat::Json => {
+                let mut sources: Vec<AskSource> = Vec::new();
+                for p in &pages {
+                    let title = match &p.title {
+                        Some(t) => t.clone(),
+                        None => p.url.clone(),
+                    };
+                    sources.push(AskSource {
+                        title,
+                        url: p.url.clone(),
+                    });
+                }
+                let result = AskResult {
+                    query: args.query,
+                    answer,
+                    sources,
+                };
+                json_result(&result)
+            }
+            OutputFormat::Markdown => text_result(format_answer(&args.query, &answer, &pages)),
         }
     }
 }

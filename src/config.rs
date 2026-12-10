@@ -71,10 +71,14 @@ pub struct SafetyConfig {
     pub max_doc_bytes: u64,
 }
 
-/// Agent settings.
+/// Agent settings (optional LLM summarization backend).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentConfig {
     pub agent_backend: String,
+    pub api_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub timeout_seconds: u64,
 }
 
 /// Admin page settings (loopback-only HTTP status/config).
@@ -151,6 +155,10 @@ impl Default for AppConfig {
             },
             agent: AgentConfig {
                 agent_backend: "off".to_string(),
+                api_url: "https://api.openai.com/v1/chat/completions".to_string(),
+                api_key: None,
+                model: "gpt-4o-mini".to_string(),
+                timeout_seconds: 60,
             },
             paper: PaperConfig {
                 openalex_base_url: "https://api.openalex.org".to_string(),
@@ -321,6 +329,29 @@ impl AppConfig {
         // --- Agent ---
         if let Some(v) = get("RUSH_SEARCH_AGENT_BACKEND") {
             config.agent.agent_backend = v;
+        }
+        if let Some(v) = get("RUSH_SEARCH_AGENT_API_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.agent.api_url = trimmed.to_string();
+            }
+        }
+        if let Some(v) = get("RUSH_SEARCH_AGENT_API_KEY") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.agent.api_key = Some(trimmed.to_string());
+            }
+        }
+        if let Some(v) = get("RUSH_SEARCH_AGENT_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.agent.model = trimmed.to_string();
+            }
+        }
+        if let Some(v) = get("RUSH_SEARCH_AGENT_TIMEOUT_SECONDS") {
+            config.agent.timeout_seconds = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_AGENT_TIMEOUT_SECONDS: {e}"))
+            })?;
         }
 
         // --- Paper / OpenAlex ---
@@ -718,6 +749,67 @@ mod tests {
         match result.err().unwrap() {
             AppError::ConfigError(msg) => {
                 assert!(msg.contains("RUSH_SEARCH_ADMIN_ENABLED"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_agent_config_default() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.agent.agent_backend, "off");
+        assert_eq!(
+            config.agent.api_url,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(config.agent.api_key, None);
+        assert_eq!(config.agent.model, "gpt-4o-mini");
+        assert_eq!(config.agent.timeout_seconds, 60);
+    }
+
+    #[test]
+    fn test_agent_config_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[
+                ("RUSH_SEARCH_AGENT_BACKEND", "api"),
+                (
+                    "RUSH_SEARCH_AGENT_API_URL",
+                    "http://127.0.0.1:9000/v1/chat/completions",
+                ),
+                ("RUSH_SEARCH_AGENT_API_KEY", "sk-test-1234"),
+                ("RUSH_SEARCH_AGENT_MODEL", "gpt-4o"),
+                ("RUSH_SEARCH_AGENT_TIMEOUT_SECONDS", "120"),
+            ])
+            .into_iter(),
+        )
+        .expect("agent env overrides should load");
+        assert_eq!(config.agent.agent_backend, "api");
+        assert_eq!(
+            config.agent.api_url,
+            "http://127.0.0.1:9000/v1/chat/completions"
+        );
+        assert_eq!(config.agent.api_key, Some("sk-test-1234".to_string()));
+        assert_eq!(config.agent.model, "gpt-4o");
+        assert_eq!(config.agent.timeout_seconds, 120);
+    }
+
+    #[test]
+    fn test_agent_backend_default_stays_off() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.agent.agent_backend, "off");
+    }
+
+    #[test]
+    fn test_agent_invalid_timeout_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_AGENT_TIMEOUT_SECONDS", "not-a-number")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_AGENT_TIMEOUT_SECONDS"));
             }
             other => panic!("expected ConfigError, got {other:?}"),
         }

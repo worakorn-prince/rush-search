@@ -15,6 +15,7 @@ use tracing::warn;
 fn env_var_for_key(key: &str) -> Option<&'static str> {
     match key {
         "github_token" => Some("RUSH_SEARCH_GITHUB_TOKEN"),
+        "agent_api_key" => Some("RUSH_SEARCH_AGENT_API_KEY"),
         _ => None,
     }
 }
@@ -287,5 +288,37 @@ mod tests {
         let path = write_keystore(&dir, "empty.json", "");
         let ks = Keystore::load(path).unwrap();
         assert!(ks.keys().is_empty());
+    }
+
+    #[test]
+    fn test_agent_api_key_env_overrides_file() {
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", r#"{"agent_api_key":"file-key"}"#);
+        let ks = Keystore::new(path.clone());
+        let _env_guard = ENV_VAR_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::set_var("RUSH_SEARCH_AGENT_API_KEY", "env-key");
+        }
+        assert_eq!(ks.get("agent_api_key"), Some("env-key".to_string()));
+        unsafe {
+            std::env::remove_var("RUSH_SEARCH_AGENT_API_KEY");
+        }
+        drop(_env_guard);
+        drop(ks);
+        drop(path);
+        let _ = dir;
+    }
+
+    #[test]
+    fn test_agent_api_key_file_value_loaded() {
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", r#"{"agent_api_key":"file-key"}"#);
+        let ks = Keystore::new(path);
+        let _env_guard = ENV_VAR_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::remove_var("RUSH_SEARCH_AGENT_API_KEY");
+        }
+        assert_eq!(ks.get("agent_api_key"), Some("file-key".to_string()));
+        drop(_env_guard);
     }
 }

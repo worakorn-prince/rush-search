@@ -2,6 +2,7 @@
 //! See `docs/architecture.md` for the design.
 
 pub mod admin;
+pub mod agent;
 pub mod aggregator;
 pub mod browser;
 pub mod cache;
@@ -29,6 +30,7 @@ pub mod sessions;
 pub mod structured;
 pub mod url_safety;
 
+pub use agent::{Backend, format_answer, parse_backend, summarize};
 pub use aggregator::{Aggregator, AggregatorOptions, Freshness};
 pub use cache::{Cache, CacheStats, CachedPage};
 pub use cache_search::{CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached};
