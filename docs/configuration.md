@@ -1,0 +1,121 @@
+# Configuration reference
+
+[← Back to README](../README.md) · [Getting started](getting-started.md) ·
+[Design & limitations](design-and-limitations.md)
+
+Configuration precedence: `RUSH_SEARCH_*` environment variables > `.env`
+file > built-in defaults. Copy the [`.env.example`](../.env.example)
+template to `.env` and adjust the values you need:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+```bash
+cp .env.example .env
+```
+
+Note: `.env.example` is a starting template, not a mirror of the built-in
+defaults — copying it **overrides** several built-in defaults, such as
+`RUSH_SEARCH_FALLBACK_ENGINES=duckduckgo` (built-in default: `mojeek`) and
+`RUSH_SEARCH_MAX_CONTENT_CHARS=200000` (built-in default: `100000`). Delete
+or edit any line whose built-in default you want to keep.
+
+## Environment variables
+
+The table below covers every variable in the current `.env.example`
+template, plus the supported variables that have built-in defaults but are
+not currently present in the template (`RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`,
+`RUSH_SEARCH_GITHUB_TOKEN`, `RUSH_SEARCH_BROWSER_HEADLESS`,
+`RUSH_SEARCH_BROWSER_POOL_SIZE`, `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS`).
+Defaults shown are the built-in defaults, not the template values where the
+two differ.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RUSH_SEARCH_LOG_LEVEL` | `info` | stderr log level (`error`…`trace`). |
+| `RUSH_SEARCH_CACHE_DIR` | `.rush-cache` | SQLite cache directory. |
+| `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24 h). |
+| `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
+| `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
+| `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. The `.env.example` template sets `duckduckgo` instead. |
+| `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
+| `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
+| `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |
+| `RUSH_SEARCH_DOWNLOAD_DIR` | `./downloads` | Directory the `download` tool writes into (created on demand). |
+| `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
+| `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |
+| `RUSH_SEARCH_MAX_DOC_BYTES` | `20971520` | Maximum bytes per `read_doc` call (20 MiB). |
+| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for OpenAlex API requests used by `paper_graph`. |
+| `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
+| `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
+| `RUSH_SEARCH_GITHUB_TOKEN` | *(unset)* | GitHub personal access token. When set, the `github` engine sends `Authorization: Bearer` and gets a higher rate limit. Takes precedence over the keystore `github_token` entry. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_PREWARM` | `true` | When `true`, the server cleans expired cache entries and enforces the size limit on startup. Never fails server start. |
+| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_ENABLED` | `false` | When `true`, enables the browser fallback renderer for pages needing JavaScript. Requires Chromium/Chrome/Edge on the host. |
+| `RUSH_SEARCH_CHROMIUM_PATH` | *(unset)* | Path to the Chromium/Chrome/Edge executable. When unset, the server searches `PATH` and standard install locations. |
+| `RUSH_SEARCH_AGENT_BACKEND` | `off` | Summarization backend: `off`, `api`, `claude-code`, or `codex`. |
+| `RUSH_SEARCH_AGENT_API_URL` | `https://api.openai.com/v1/chat/completions` | LLM API endpoint used when `agent_backend=api`. |
+| `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
+| `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
+| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | LLM request timeout in seconds when `agent_backend=api`. |
+| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication; accepts loopback addresses only. |
+| `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
+
+## Configuration notes
+
+- **Keystore**: credentials live in the JSON keystore file (see
+  [Keystore](#keystore-credentials)); environment variables take precedence
+  over keystore entries, and the file is hot-reloaded when it changes.
+- **Prewarm**: with `RUSH_SEARCH_PREWARM=true` (the default) the server
+  cleans expired cache entries and enforces the size limit at startup; a
+  prewarm failure never prevents the server from starting.
+- **Agent backend**: `ask` only works when `RUSH_SEARCH_AGENT_BACKEND` is
+  `api`, `claude-code` or `codex`. The `api` backend needs an API key
+  (`RUSH_SEARCH_AGENT_API_KEY` or the keystore `agent_api_key` entry); the
+  `claude-code` / `codex` backends need that CLI on `PATH`.
+- **Admin page**: disabled by default, loopback-only and unauthenticated —
+  see [Admin page](design-and-limitations.md#admin-page).
+- **Paper graph**: `paper_graph` looks up citations on OpenAlex; its base
+  URL is `RUSH_SEARCH_OPENALEX_BASE_URL` (default
+  `https://api.openalex.org`).
+
+## Keystore (credentials)
+
+The keystore holds `key → value` string pairs in a JSON file (default
+`.rush-cache/keystore.json`, configurable via `RUSH_SEARCH_KEYSTORE_PATH`). The
+file is hot-reloaded automatically when its modification time changes, and is
+written atomically (temp file + rename) so a crash never leaves a half-written
+file.
+
+Current mapping:
+
+| Key | Environment variable |
+|-----|----------------------|
+| `github_token` | `RUSH_SEARCH_GITHUB_TOKEN` |
+| `agent_api_key` | `RUSH_SEARCH_AGENT_API_KEY` |
+
+Resolution order: the environment variable wins if set and non-empty; otherwise
+the value from the keystore file is used. Secret values are never logged.
+
+Example keystore file:
+
+```json
+{
+  "github_token": "ghp_...your-token..."
+}
+```
+
+## GitHub rate limits
+
+GitHub is queried anonymously by default, which GitHub throttles aggressively
+(roughly 10 requests/minute per IP). Set `RUSH_SEARCH_GITHUB_TOKEN` (or the
+`github_token` entry in the keystore) to send an authenticated
+`Authorization: Bearer` request, which gives a substantially higher rate limit
+and more reliable results. When no token is configured the engine still works
+unauthenticated; failures are contained per engine by the circuit breaker.
