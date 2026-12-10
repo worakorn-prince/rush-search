@@ -2,6 +2,8 @@
 
 # rush-search
 
+<p align="center"><img src="access/rush_search_logo_dark_2000.png" alt="rush-search logo" width="180"></p>
+
 A keyless **Rust MCP server** for multi-engine web search, page fetch, and
 research over stdio (JSON-RPC on stdin/stdout; logs go to stderr only).
 No API keys are required for the core tools: it talks to public search

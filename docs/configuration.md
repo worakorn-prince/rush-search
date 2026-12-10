@@ -1,5 +1,7 @@
 # Configuration reference
 
+<p align="center"><img src="../access/rush_search_logo_dark_2000.png" alt="rush-search logo" width="120"></p>
+
 [← Back to README](../README.md) · [Getting started](getting-started.md) ·
 [Design & limitations](design-and-limitations.md)
 

@@ -2,6 +2,8 @@
 
 # rush-search
 
+<p align="center"><img src="access/rush_search_logo_dark_2000.png" alt="rush-search logo" width="180"></p>
+
 Search MCP Server (Rust) — a keyless, multi-engine web search, page fetch, and
 research server that exposes its capabilities as tools over the Model Context
 Protocol (MCP).
