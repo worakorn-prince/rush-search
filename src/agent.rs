@@ -652,6 +652,7 @@ mod tests {
                 "powershell".to_string(),
                 vec![
                     "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
                     "-Command".to_string(),
                     "[Console]::In.ReadToEnd()".to_string(),
                 ],
@@ -659,7 +660,8 @@ mod tests {
         } else {
             ("cat".to_string(), Vec::new())
         };
-        let out = run_cli_command(&cmd, &args, "cli-ok-stdin-echo", Duration::from_secs(10))
+        // PowerShell cold start on CI runners can exceed 10s; allow 30s.
+        let out = run_cli_command(&cmd, &args, "cli-ok-stdin-echo", Duration::from_secs(30))
             .await
             .expect("echo command should succeed");
         assert_eq!(out, "cli-ok-stdin-echo");
