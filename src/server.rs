@@ -1,5 +1,5 @@
 //! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
-//! `fetch_batch`, `research`, and `cache_search` tools.
+//! `fetch_batch`, `research`, `cache_search`, and `extract_structured` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
@@ -16,6 +16,7 @@ use crate::fetcher::Fetcher;
 use crate::formatting::{
     OutputFormat, SearchResultView, estimate_tokens, format_fetched_page, format_search_results,
 };
+use crate::httpfetch::HttpFetcher;
 use crate::ratelimit::TokenBucket;
 use crate::research::{ResearchOptions, format_research};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -197,6 +198,16 @@ pub struct CacheSearchArgs {
     /// Maximum results (1..=50, default 10).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Output format: "json" (default) or "markdown".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Arguments for the `extract_structured` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExtractStructuredArgs {
+    /// URL of the HTML page to inspect.
+    pub url: String,
     /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
@@ -670,6 +681,60 @@ impl AppServer {
                 &items,
                 OutputFormat::Markdown,
             )),
+        }
+    }
+
+    /// Extract JSON-LD, Open Graph, Twitter Card and microdata from an HTML page.
+    #[tool(
+        name = "extract_structured",
+        description = "Use when you need page metadata and structured data (JSON-LD, Open Graph, Twitter Card, microdata) from an HTML page. Fetches the HTML with the SSRF guard (5 MiB cap) and returns JSON by default or readable markdown; non-HTML content types are rejected. Do not use for the page's main text (use `fetch`) or for live search (use `search`)."
+    )]
+    async fn extract_structured(
+        &self,
+        params: Parameters<ExtractStructuredArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.url.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "url must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
+
+        let fetcher = HttpFetcher::from_config(&self.config)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let (html, content_type) = fetcher
+            .fetch_text_with_type(&args.url, 5 * 1024 * 1024)
+            .await
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        if let Some(content_type) = content_type {
+            let mime = content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if mime != "text/html" && mime != "application/xhtml+xml" {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32603),
+                    format!("unsupported content-type \"{mime}\": expected HTML"),
+                    None,
+                ));
+            }
+        }
+
+        let data = crate::structured::extract_structured(&args.url, &html);
+        match format {
+            OutputFormat::Json => json_result(&data),
+            OutputFormat::Markdown => {
+                text_result(crate::structured::format_structured(&data, format))
+            }
         }
     }
 }

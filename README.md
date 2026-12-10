@@ -18,6 +18,8 @@ content of pages, and caches results locally.
 - **Research**: search + fetch the top results' full content in one call.
 - **Cache search**: full-text search (SQLite FTS5) the content of pages already
   fetched and cached, with whitespace-collapsed snippets.
+- **Structured extraction**: JSON-LD, Open Graph, Twitter Card, canonical URL,
+  `meta[name]` values and microdata items from an HTML page.
 - **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
   tool call.
 - **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
@@ -97,7 +99,7 @@ edit the lines you want the built-in defaults for.
 ### Smoke test (offline)
 
 `tests/mcp_e2e.rs` spawns the binary, performs the full handshake, checks all
-eight tools, fetches pages from a loopback HTTP server, and verifies argument
+nine tools, fetches pages from a loopback HTTP server, and verifies argument
 validation — with no external network access:
 
 ```powershell
@@ -116,6 +118,7 @@ validation — with no external network access:
 | `fetch_batch` | `urls` (1–50), `max_chars?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
 | `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
+| `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 
 Tool argument notes:
 
@@ -222,9 +225,9 @@ See `docs/architecture.md` for the full design.
   hostnames are not re-resolved and pinned between the check and the request,
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
-- **No PDF/DOCX reading or browser rendering yet**: `read_doc`, structured
-  extraction, comparison, downloads and PDF/DOCX/browser support are phase-2
-  scope; this MVP ships the eight tools listed above.
+- **No PDF/DOCX reading or browser rendering yet**: `read_doc`, comparison,
+  downloads and PDF/DOCX/browser support are phase-2 scope; this MVP ships the
+  nine tools listed above.
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time.

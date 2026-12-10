@@ -18,6 +18,7 @@ pub mod reader;
 pub mod research;
 pub mod server;
 pub mod sessions;
+pub mod structured;
 pub mod url_safety;
 
 pub use aggregator::{Aggregator, AggregatorOptions, Freshness};
@@ -37,6 +38,7 @@ pub use reader::{ReaderOutput, extract_main_content};
 pub use research::{ResearchItem, ResearchOptions, format_research, research};
 pub use server::{AppServer, serve_stdio};
 pub use sessions::Session;
+pub use structured::{MicrodataItem, StructuredData, extract_structured, format_structured};
 pub use url_safety::is_safe_url;
 
 /// Crate version (from Cargo.toml).
