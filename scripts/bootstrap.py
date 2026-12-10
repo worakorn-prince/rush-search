@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ติดตั้ง rush-search เป็น MCP กลางของ OpenCode แบบกดครั้งเดียว"""
+"""ติดตั้ง rush-search เป็น MCP กลางของ OpenCode / Claude Code / Codex แบบกดครั้งเดียว"""
 
 import argparse
 import json
@@ -19,6 +19,11 @@ DOWNLOAD_DIR = REPO_ROOT / "downloads"
 KEYSTORE_PATH = CACHE_DIR / "keystore.json"
 CONFIG_PATH = Path.home() / ".config" / "opencode" / "opencode.jsonc"
 BACKUP_PATH = Path(str(CONFIG_PATH) + ".bak-bootstrap")
+CODEX_DIR = Path.home() / ".codex"
+CODEX_CONFIG_PATH = CODEX_DIR / "config.toml"
+CODEX_BACKUP_PATH = Path(str(CODEX_CONFIG_PATH) + ".bak-bootstrap")
+HARNESS_ORDER = ("opencode", "claude", "codex")
+HARNESS_LABELS = {"opencode": "OpenCode", "claude": "Claude Code", "codex": "Codex"}
 DESIRED_FIELDS = {
     "cwd": str(REPO_ROOT),
     "pool": True,
@@ -45,6 +50,35 @@ CARGO_MISSING_MESSAGE = """ไม่พบ Rust toolchain (คำสั่ง `c
   - Windows: รัน rustup-init.exe จากเว็บดังกล่าว แล้วตรวจสอบด้วยคำสั่ง: cargo --version
   - macOS/Linux: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"""
 
+CLAUDE_MISSING_MESSAGE = """ไม่พบ Claude Code CLI (คำสั่ง `claude`) ใน PATH
+กรุณาติดตั้ง Claude Code ก่อน แล้วเปิดเทอร์มินัลใหม่และรันตัวติดตั้งนี้อีกครั้ง:
+  - เอกสารและวิธีติดตั้ง: https://docs.claude.com/en/docs/claude-code/setup
+  - Windows (PowerShell): irm https://claude.ai/install.ps1 | iex หรือ npm install -g @anthropic-ai/claude-code
+  - macOS/Linux/WSL: curl -fsSL https://claude.ai/install.sh | bash หรือ npm install -g @anthropic-ai/claude-code
+ตรวจสอบหลังติดตั้งด้วยคำสั่ง: claude --version"""
+
+CODEX_MISSING_MESSAGE = """ไม่พบ Codex CLI (คำสั่ง `codex`) ใน PATH และไม่พบโฟลเดอร์ ~/.codex
+กรุณาติดตั้ง Codex ก่อน แล้วเปิดเทอร์มินัลใหม่และรันตัวติดตั้งนี้อีกครั้ง:
+  - โปรเจกต์และวิธีติดตั้ง: https://github.com/openai/codex
+  - ติดตั้งผ่าน npm: npm install -g @openai/codex
+  - หรือติดตั้งแอป Codex บนเดสก์ท็อป (โฟลเดอร์ ~/.codex และไฟล์ config.toml จะถูกสร้างให้อัตโนมัติ)
+ตรวจสอบหลังติดตั้งด้วยคำสั่ง: codex --version"""
+
+ALL_MISSING_MESSAGE = (
+    "ไม่พบ harness ใดเลยสักตัว (OpenCode / Claude Code / Codex) กรุณาติดตั้งอย่างน้อยหนึ่งตัวก่อน แล้วเปิดเทอร์มินัลใหม่และรันตัวติดตั้งนี้อีกครั้ง:\n\n"
+    + OPENCODE_MISSING_MESSAGE
+    + "\n\n"
+    + CLAUDE_MISSING_MESSAGE
+    + "\n\n"
+    + CODEX_MISSING_MESSAGE
+)
+
+MISSING_MESSAGES = {
+    "opencode": OPENCODE_MISSING_MESSAGE,
+    "claude": CLAUDE_MISSING_MESSAGE,
+    "codex": CODEX_MISSING_MESSAGE,
+}
+
 
 def configure_output():
     for stream in (sys.stdout, sys.stderr):
@@ -66,6 +100,20 @@ def command_prefix_for_path(path_value):
 
 def resolve_opencode():
     found = shutil.which("opencode")
+    if not found:
+        return None
+    return command_prefix_for_path(found)
+
+
+def resolve_claude():
+    found = shutil.which("claude")
+    if not found:
+        return None
+    return command_prefix_for_path(found)
+
+
+def resolve_codex():
+    found = shutil.which("codex")
     if not found:
         return None
     return command_prefix_for_path(found)
@@ -120,6 +168,62 @@ def mcp_registered(opencode_prefix):
         if attempt == 0:
             time.sleep(1)
     return last_registered, last_output
+
+
+def output_mentions_rush_search(text):
+    return any(re.search(r"\brush-search\b", line) for line in text.splitlines())
+
+
+def claude_registered(claude_prefix):
+    try:
+        result = run_capture(claude_prefix + ["mcp", "list"], timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        return None, str(error)
+    output = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0:
+        return None, output.strip()
+    for line in (result.stdout or "").splitlines():
+        if re.search(r"\brush-search\b", line):
+            return True, line.strip()
+    return False, output.strip()
+
+
+def codex_cli_registered(codex_prefix):
+    try:
+        result = run_capture(codex_prefix + ["mcp", "list"], timeout=60)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        return None, str(error)
+    output = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0:
+        return None, output.strip()
+    for line in (result.stdout or "").splitlines():
+        if re.search(r"\brush-search\b", line):
+            return True, line.strip()
+    return False, output.strip()
+
+
+def build_claude_add_command(claude_prefix):
+    command = list(claude_prefix) + ["mcp", "add", "--scope", "user", "--transport", "stdio"]
+    for env_name, env_value in MCP_ENV.items():
+        command += ["--env", f"{env_name}={env_value}"]
+    command += ["rush-search", "--", str(BINARY_PATH)]
+    return command
+
+
+def detect_harnesses():
+    opencode_prefix = resolve_opencode()
+    claude_prefix = resolve_claude()
+    codex_prefix = resolve_codex()
+    codex_folder_exists = CODEX_DIR.is_dir()
+    return {
+        "opencode": {"found": opencode_prefix is not None, "prefix": opencode_prefix, "folder_exists": False},
+        "claude": {"found": claude_prefix is not None, "prefix": claude_prefix, "folder_exists": False},
+        "codex": {
+            "found": codex_prefix is not None or codex_folder_exists,
+            "prefix": codex_prefix,
+            "folder_exists": codex_folder_exists,
+        },
+    }
 
 
 def skip_string(text, start):
@@ -502,6 +606,224 @@ def patch_config_file():
     return changed
 
 
+CODEX_TARGET_HEADERS = {"mcp_servers.rush-search", "mcp_servers.rush-search.env"}
+_TOML_HEADER_RE = re.compile(r"^\[\s*([^\]]+?)\s*\](\s*(#.*)?)$")
+
+
+def toml_string(value):
+    parts = ['"']
+    for char in value:
+        if char == '"':
+            parts.append('\\"')
+        elif char == "\\":
+            parts.append("\\\\")
+        elif char == "\n":
+            parts.append("\\n")
+        elif char == "\r":
+            parts.append("\\r")
+        elif char == "\t":
+            parts.append("\\t")
+        elif char == "\b":
+            parts.append("\\b")
+        elif char == "\f":
+            parts.append("\\f")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\u{ord(char):04X}")
+        else:
+            parts.append(char)
+    parts.append('"')
+    return "".join(parts)
+
+
+def toml_header_name(line):
+    matched = _TOML_HEADER_RE.match(line.strip())
+    if matched is None:
+        return None
+    return re.sub(r"[\s\"']+", "", matched.group(1))
+
+
+def scan_toml_multiline_state(line, state):
+    index = 0
+    while index < len(line):
+        if state == '"""':
+            if line.startswith('"""', index):
+                state = None
+                index += 3
+                continue
+            if line[index] == "\\":
+                index += 2
+                continue
+            index += 1
+            continue
+        if state == "'''":
+            if line.startswith("'''", index):
+                state = None
+                index += 3
+                continue
+            index += 1
+            continue
+        if line.startswith('"""', index):
+            state = '"""'
+            index += 3
+            continue
+        if line.startswith("'''", index):
+            state = "'''"
+            index += 3
+            continue
+        char = line[index]
+        if char == '"':
+            index = skip_string(line, index)
+            continue
+        if char == "'":
+            closing = line.find("'", index + 1)
+            index = len(line) if closing == -1 else closing + 1
+            continue
+        if char == "#":
+            break
+        index += 1
+    return state
+
+
+def classify_toml_lines(lines):
+    classified = []
+    state = None
+    for line in lines:
+        if state is None:
+            header = toml_header_name(line)
+            if header is not None:
+                classified.append((True, header))
+                state = scan_toml_multiline_state(line, None)
+                continue
+        classified.append((False, None))
+        state = scan_toml_multiline_state(line, state)
+    return classified
+
+
+def split_toml_lines(text):
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
+def build_codex_section_lines():
+    lines = [
+        "[mcp_servers.rush-search]",
+        f"command = {toml_string(str(BINARY_PATH))}",
+        f"cwd = {toml_string(str(REPO_ROOT))}",
+        "",
+        "[mcp_servers.rush-search.env]",
+    ]
+    for env_name, env_value in MCP_ENV.items():
+        lines.append(f"{env_name} = {toml_string(env_value)}")
+    return lines
+
+
+def patch_codex_toml_text(text):
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = split_toml_lines(text)
+    classified = classify_toml_lines(lines)
+    kept_lines = []
+    skipping = False
+    for line, (is_header, header_name) in zip(lines, classified):
+        if is_header:
+            skipping = header_name in CODEX_TARGET_HEADERS
+            if skipping:
+                continue
+        if skipping:
+            continue
+        kept_lines.append(line)
+    while kept_lines and not kept_lines[-1].strip():
+        kept_lines.pop()
+    if kept_lines:
+        kept_lines.append("")
+    kept_lines.extend(build_codex_section_lines())
+    new_text = newline.join(kept_lines) + newline
+    return new_text, new_text != text
+
+
+def decode_toml_string_token(token):
+    stripped = token.strip()
+    if stripped.startswith('"'):
+        end = skip_string(stripped, 0)
+        raw = stripped[:end]
+        try:
+            return json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            return raw[1:-1] if len(raw) >= 2 else raw
+    if stripped.startswith("'"):
+        closing = stripped.find("'", 1)
+        return stripped[1:closing] if closing != -1 else stripped[1:]
+    return stripped
+
+
+def get_codex_status(text):
+    lines = split_toml_lines(text)
+    classified = classify_toml_lines(lines)
+    sections = {}
+    current_header = None
+    for line, (is_header, header_name) in zip(lines, classified):
+        if is_header:
+            current_header = header_name
+            if current_header in CODEX_TARGET_HEADERS:
+                sections.setdefault(current_header, {})
+            continue
+        if current_header not in CODEX_TARGET_HEADERS:
+            continue
+        matched = re.match(r"\s*([A-Za-z0-9_-]+)\s*=\s*(.+)$", line)
+        if matched is None:
+            continue
+        sections[current_header][matched.group(1)] = decode_toml_string_token(matched.group(2))
+    main_section = sections.get("mcp_servers.rush-search", {})
+    env_section = sections.get("mcp_servers.rush-search.env", {})
+    return {
+        "section_exists": "mcp_servers.rush-search" in sections,
+        "env_section_exists": "mcp_servers.rush-search.env" in sections,
+        "command": main_section.get("command"),
+        "cwd": main_section.get("cwd"),
+        "env": env_section,
+        "command_ok": main_section.get("command") == str(BINARY_PATH),
+        "cwd_ok": main_section.get("cwd") == str(REPO_ROOT),
+        "env_ok": "mcp_servers.rush-search.env" in sections
+        and all(env_section.get(name) == value for name, value in MCP_ENV.items()),
+    }
+
+
+def patch_codex_config_file(config_path=None):
+    path = CODEX_CONFIG_PATH if config_path is None else config_path
+    backup_path = Path(str(path) + ".bak-bootstrap")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(build_codex_section_lines()) + "\n", encoding="utf-8")
+        return True
+    original_text = path.read_bytes().decode("utf-8")
+    if not backup_path.exists():
+        shutil.copyfile(path, backup_path)
+    new_text, changed = patch_codex_toml_text(original_text)
+    if changed:
+        path.write_bytes(new_text.encode("utf-8"))
+    return changed
+
+
+def build_snippet():
+    return {
+        "mcpServers": {
+            "rush-search": {
+                "command": str(BINARY_PATH),
+                "args": [],
+                "env": dict(MCP_ENV),
+            }
+        }
+    }
+
+
+def do_snippet():
+    if not BINARY_PATH.is_file():
+        print(
+            f"หมายเหตุ: ยังไม่พบไฟล์ปฏิบัติการที่ {BINARY_PATH} กรุณารันตัวติดตั้ง (ไม่มี --snippet) เพื่อ build ก่อนใช้งาน snippet นี้",
+            file=sys.stderr,
+        )
+    print(json.dumps(build_snippet(), ensure_ascii=False, indent=2))
+    return 0
+
+
 def print_field_status(status):
     field_labels = {
         "cwd": "cwd (โฟลเดอร์ทำงานของเซิร์ฟเวอร์)",
@@ -519,7 +841,117 @@ def print_field_status(status):
             print(f"  - {label}: ไม่ถูกต้อง (ปัจจุบัน: {info['current']}, ค่าที่ต้องการ: {json_literal(desired)})")
 
 
-def do_check():
+def check_opencode(opencode_prefix):
+    ok = True
+    print("OpenCode CLI: พบใน PATH")
+    try:
+        registered, detail = mcp_registered(opencode_prefix)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        registered, detail = None, str(error)
+    if registered is True:
+        print(f"การลงทะเบียน MCP กลาง (rush-search): ลงทะเบียนแล้ว ({detail})")
+    elif registered is False:
+        print("การลงทะเบียน MCP กลาง (rush-search): ยังไม่ได้ลงทะเบียน")
+        ok = False
+    else:
+        print(f"การลงทะเบียน MCP กลาง (rush-search): ตรวจสอบไม่ได้ ({detail})")
+        ok = False
+
+    if not CONFIG_PATH.is_file():
+        print(f"ไฟล์คอนฟิกกลาง: ไม่พบ - {CONFIG_PATH}")
+        ok = False
+    else:
+        print(f"ไฟล์คอนฟิกกลาง: มีอยู่ - {CONFIG_PATH}")
+        try:
+            config_text = CONFIG_PATH.read_bytes().decode("utf-8")
+            status = get_rush_status(config_text)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            print(f"  อ่านคอนฟิกไม่ได้: {error}")
+            ok = False
+        else:
+            if not status["block_exists"]:
+                print("  บล็อก rush-search: ไม่พบในคอนฟิก")
+                ok = False
+            else:
+                print("  บล็อก rush-search: พบในคอนฟิก")
+                print_field_status(status)
+                if not all(info["ok"] for info in status["fields"].values()):
+                    ok = False
+    return ok
+
+
+def check_claude(claude_prefix):
+    print("Claude Code CLI: พบใน PATH")
+    registered, detail = claude_registered(claude_prefix)
+    if registered is True:
+        print(f"การลงทะเบียน MCP (rush-search): ลงทะเบียนระดับผู้ใช้แล้ว ({detail})")
+        print("  (ตรวจยืนยันด้วย claude mcp list)")
+        return True
+    if registered is False:
+        print("การลงทะเบียน MCP (rush-search): ยังไม่ได้ลงทะเบียนใน Claude Code")
+        return False
+    print(f"การลงทะเบียน MCP (rush-search): ตรวจสอบไม่ได้ ({detail})")
+    return False
+
+
+def check_codex(info):
+    codex_prefix = info["prefix"]
+    ok = True
+    if codex_prefix is not None:
+        print("Codex CLI: พบใน PATH")
+    else:
+        print("Codex CLI: ไม่พบใน PATH (ตรวจ/ลงทะเบียนผ่านไฟล์คอนฟิกแทน)")
+    print(f"โฟลเดอร์ ~/.codex: {'พบ' if info['folder_exists'] else 'ไม่พบ'} - {CODEX_DIR}")
+
+    if not CODEX_CONFIG_PATH.is_file():
+        print(f"ไฟล์คอนฟิก Codex: ไม่พบ - {CODEX_CONFIG_PATH}")
+        ok = False
+    else:
+        print(f"ไฟล์คอนฟิก Codex: มีอยู่ - {CODEX_CONFIG_PATH}")
+        try:
+            status = get_codex_status(CODEX_CONFIG_PATH.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            print(f"  อ่านคอนฟิกไม่ได้: {error}")
+            ok = False
+        else:
+            if not status["section_exists"]:
+                print("  ส่วน [mcp_servers.rush-search]: ไม่พบใน config.toml")
+                ok = False
+            else:
+                print("  ส่วน [mcp_servers.rush-search]: พบใน config.toml")
+                if status["command_ok"]:
+                    print(f"  - command: ถูกต้องแล้ว ({status['command']})")
+                else:
+                    print(f"  - command: ไม่ถูกต้อง (ปัจจุบัน: {status['command']}, ค่าที่ต้องการ: {BINARY_PATH})")
+                    ok = False
+                if status["cwd_ok"]:
+                    print(f"  - cwd: ถูกต้องแล้ว ({status['cwd']})")
+                else:
+                    print(f"  - cwd: ไม่ถูกต้อง (ปัจจุบัน: {status['cwd']}, ค่าที่ต้องการ: {REPO_ROOT})")
+                    ok = False
+                if status["env_section_exists"] and status["env_ok"]:
+                    print("  - env (RUSH_SEARCH_*): ถูกต้องครบทุกค่า")
+                else:
+                    missing_env = [
+                        name for name, value in MCP_ENV.items() if status["env"].get(name) != value
+                    ]
+                    print(f"  - env (RUSH_SEARCH_*): ยังไม่ครบ/ไม่ถูกต้อง: {', '.join(missing_env)}")
+                    ok = False
+
+    if codex_prefix is not None:
+        registered, detail = codex_cli_registered(codex_prefix)
+        if registered is True:
+            print(f"การลงทะเบียน MCP (rush-search): ยืนยันด้วย codex mcp list แล้วพบ ({detail})")
+        elif registered is False:
+            print("การลงทะเบียน MCP (rush-search): codex mcp list ยังไม่เห็น rush-search")
+            ok = False
+        else:
+            print(f"การลงทะเบียน MCP (rush-search): ตรวจสอบด้วย codex mcp list ไม่ได้ ({detail})")
+            ok = False
+    return ok
+
+
+def do_check(selected="all"):
     print("=== ตรวจสถานะการติดตั้ง rush-search (โหมด --check ไม่มีการแก้ไขไฟล์ใด ๆ) ===")
     overall_ok = True
 
@@ -545,46 +977,33 @@ def do_check():
         if not binary_exists:
             overall_ok = False
 
-    opencode_prefix = resolve_opencode()
-    if opencode_prefix is None:
-        print("OpenCode CLI: ไม่พบใน PATH")
-        print(OPENCODE_MISSING_MESSAGE)
+    detection = detect_harnesses()
+    if selected != "all" and not detection[selected]["found"]:
+        print(f"--- {HARNESS_LABELS[selected]} ---")
+        print(f"{HARNESS_LABELS[selected]}: ไม่พบในเครื่องนี้")
+        print(MISSING_MESSAGES[selected])
+        overall_ok = False
+    elif selected == "all" and not any(info["found"] for info in detection.values()):
+        print("ไม่พบ harness ใดเลยสักตัว (OpenCode / Claude Code / Codex)")
+        print(ALL_MISSING_MESSAGE)
         overall_ok = False
     else:
-        print("OpenCode CLI: พบใน PATH")
-        try:
-            registered, detail = mcp_registered(opencode_prefix)
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
-            registered, detail = None, str(error)
-        if registered is True:
-            print(f"การลงทะเบียน MCP กลาง (rush-search): ลงทะเบียนแล้ว ({detail})")
-        elif registered is False:
-            print("การลงทะเบียน MCP กลาง (rush-search): ยังไม่ได้ลงทะเบียน")
-            overall_ok = False
-        else:
-            print(f"การลงทะเบียน MCP กลาง (rush-search): ตรวจสอบไม่ได้ ({detail})")
-            overall_ok = False
-
-    if not CONFIG_PATH.is_file():
-        print(f"ไฟล์คอนฟิกกลาง: ไม่พบ - {CONFIG_PATH}")
-        overall_ok = False
-    else:
-        print(f"ไฟล์คอนฟิกกลาง: มีอยู่ - {CONFIG_PATH}")
-        try:
-            config_text = CONFIG_PATH.read_bytes().decode("utf-8")
-            status = get_rush_status(config_text)
-        except (OSError, UnicodeDecodeError, ValueError) as error:
-            print(f"  อ่านคอนฟิกไม่ได้: {error}")
-            overall_ok = False
-        else:
-            if not status["block_exists"]:
-                print("  บล็อก rush-search: ไม่พบในคอนฟิก")
-                overall_ok = False
+        for harness in HARNESS_ORDER:
+            if selected != "all" and harness != selected:
+                continue
+            info = detection[harness]
+            print(f"--- {HARNESS_LABELS[harness]} ---")
+            if not info["found"]:
+                print(f"{HARNESS_LABELS[harness]}: ไม่พบในเครื่องนี้ ข้ามให้ (ไม่ถือว่าผิดพลาด)")
+                continue
+            if harness == "opencode":
+                harness_ok = check_opencode(info["prefix"])
+            elif harness == "claude":
+                harness_ok = check_claude(info["prefix"])
             else:
-                print("  บล็อก rush-search: พบในคอนฟิก")
-                print_field_status(status)
-                if not all(info["ok"] for info in status["fields"].values()):
-                    overall_ok = False
+                harness_ok = check_codex(info)
+            if not harness_ok:
+                overall_ok = False
 
     if overall_ok:
         print("สรุป: การติดตั้งพร้อมใช้งานครบถ้วน")
@@ -593,17 +1012,155 @@ def do_check():
     return 1
 
 
-def do_install():
-    print("=== ติดตั้ง rush-search เป็น MCP กลางของ OpenCode ===")
-    opencode_prefix = resolve_opencode()
-    if opencode_prefix is None:
+def install_opencode(opencode_prefix):
+    print("ลงทะเบียน MCP กลางของ OpenCode")
+    try:
+        registered, detail = mcp_registered(opencode_prefix)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        print(f"ตรวจสอบรายการ MCP ไม่ได้: {error}", file=sys.stderr)
         print(OPENCODE_MISSING_MESSAGE, file=sys.stderr)
+        return False
+    if registered is True:
+        print(f"  - rush-search ลงทะเบียนไว้แล้ว ข้ามการลงทะเบียนซ้ำ ({detail})")
+    else:
+        if detail and registered is None:
+            print(f"  - ตรวจสอบรายการ MCP ไม่ได้ก่อนลงทะเบียน: {detail}")
+        add_command = opencode_prefix + ["mcp", "add", "rush-search", "--global"]
+        for env_name, env_value in MCP_ENV.items():
+            add_command += ["--env", f"{env_name}={env_value}"]
+        add_command += ["--", str(BINARY_PATH)]
+        print("  - ยังไม่มี rush-search ใน OpenCode กำลังลงทะเบียนแบบ global ...")
+        print("    (ตัวติดตั้งจะไม่ตั้ง RUSH_SEARCH_ALLOW_PRIVATE_HOSTS ค่าเริ่มต้น false ปลอดภัยกว่า)")
+        try:
+            add_result = run_capture(add_command, timeout=180)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+            print(f"ลงทะเบียน MCP ไม่สำเร็จ: {error}", file=sys.stderr)
+            print(OPENCODE_MISSING_MESSAGE, file=sys.stderr)
+            return False
+        add_output = ((add_result.stdout or "") + "\n" + (add_result.stderr or "")).strip()
+        if add_output:
+            print(add_output)
+        if add_result.returncode != 0:
+            print("ลงทะเบียน MCP กลางไม่สำเร็จ กรุณาตรวจสอบว่า OpenCode CLI ใช้งานได้แล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
+            return False
+        print("  - ลงทะเบียน rush-search แบบ global สำเร็จ")
+
+    print(f"ปรับคอนฟิกกลางให้บล็อก rush-search มี cwd/pool/protocol - {CONFIG_PATH}")
+    config_existed = CONFIG_PATH.is_file()
+    backup_created = False
+    if config_existed:
+        backup_created = ensure_backup()
+        if backup_created:
+            print(f"  - สำรองคอนฟิกเดิมไว้ที่: {BACKUP_PATH}")
+        elif BACKUP_PATH.exists():
+            print(f"  - มีไฟล์สำรองเดิมอยู่แล้ว คงไฟล์สำรองไว้ไม่เขียนทับ: {BACKUP_PATH}")
+    changed = patch_config_file()
+    if not config_existed:
+        print("  - สร้างไฟล์คอนฟิกกลางใหม่พร้อมบล็อก rush-search แล้ว")
+    elif changed:
+        print("  - ปรับ/เพิ่มเฉพาะ cwd, pool และ protocol ในบล็อก rush-search แล้ว (รักษาค่าคอนฟิกอื่นทั้งหมด)")
+    else:
+        print("  - cwd, pool และ protocol ถูกต้องอยู่แล้ว ไม่มีการแก้ไขไฟล์คอนฟิก")
+    if CONFIG_PATH.is_file():
+        try:
+            final_status = get_rush_status(CONFIG_PATH.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            print(f"ตรวจสอบคอนฟิกหลังติดตั้งไม่ได้: {error}", file=sys.stderr)
+            return False
+        print_field_status(final_status)
+        if not final_status["block_exists"] or not all(info["ok"] for info in final_status["fields"].values()):
+            print("คอนฟิกหลังติดตั้งยังไม่ครบ กรุณาตรวจสอบไฟล์คอนฟิกแล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
+            return False
+    return True
+
+
+def install_claude(claude_prefix):
+    print("ลงทะเบียน MCP ระดับผู้ใช้กับ Claude Code")
+    registered, detail = claude_registered(claude_prefix)
+    if registered is True:
+        print(f"  - rush-search ลงทะเบียนไว้แล้วใน Claude Code ข้ามการลงทะเบียนซ้ำ ({detail})")
+        return True
+    if registered is None and detail:
+        print(f"  - ตรวจสอบรายการ MCP ของ Claude Code ไม่ได้ก่อนลงทะเบียน: {detail}")
+    print("  - ยังไม่มี rush-search ใน Claude Code กำลังลงทะเบียนระดับผู้ใช้ (--scope user) ...")
+    print("    (ตัวติดตั้งจะไม่ตั้ง RUSH_SEARCH_ALLOW_PRIVATE_HOSTS ค่าเริ่มต้น false ปลอดภัยกว่า)")
+    try:
+        add_result = run_capture(build_claude_add_command(claude_prefix), timeout=180)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
+        print(f"ลงทะเบียนกับ Claude Code ไม่สำเร็จ: {error}", file=sys.stderr)
+        print(CLAUDE_MISSING_MESSAGE, file=sys.stderr)
+        return False
+    add_output = ((add_result.stdout or "") + "\n" + (add_result.stderr or "")).strip()
+    if add_output:
+        print(add_output)
+    if add_result.returncode != 0:
+        print("ลงทะเบียนกับ Claude Code ไม่สำเร็จ กรุณาตรวจสอบว่า Claude Code CLI ใช้งานได้แล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
+        return False
+    print("  - ลงทะเบียน rush-search กับ Claude Code สำเร็จ")
+    return True
+
+
+def install_codex(codex_prefix):
+    print(f"ลงทะเบียนกับ Codex โดยแก้ไฟล์คอนฟิก - {CODEX_CONFIG_PATH}")
+    config_existed = CODEX_CONFIG_PATH.is_file()
+    backup_created = config_existed and not CODEX_BACKUP_PATH.exists()
+    try:
+        changed = patch_codex_config_file()
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        print(f"แก้ไฟล์คอนฟิกของ Codex ไม่สำเร็จ: {error}", file=sys.stderr)
+        return False
+    if not config_existed:
+        print("  - สร้างไฟล์ ~/.codex/config.toml พร้อมส่วน [mcp_servers.rush-search] แล้ว")
+    else:
+        if backup_created:
+            print(f"  - สำรองคอนฟิกเดิมไว้ที่: {CODEX_BACKUP_PATH}")
+        elif CODEX_BACKUP_PATH.exists():
+            print(f"  - มีไฟล์สำรองเดิมอยู่แล้ว คงไฟล์สำรองไว้ไม่เขียนทับ: {CODEX_BACKUP_PATH}")
+        if changed:
+            print("  - เขียน/แทนที่เฉพาะส่วน [mcp_servers.rush-search] และ env แล้ว (รักษาค่าคอนฟิกอื่นทั้งหมด)")
+        else:
+            print("  - ส่วน [mcp_servers.rush-search] ถูกต้องอยู่แล้ว ไม่มีการแก้ไขไฟล์")
+    try:
+        status = get_codex_status(CODEX_CONFIG_PATH.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        print(f"ตรวจสอบคอนฟิกของ Codex หลังติดตั้งไม่ได้: {error}", file=sys.stderr)
+        return False
+    if not (status["section_exists"] and status["command_ok"] and status["cwd_ok"] and status["env_ok"]):
+        print("คอนฟิกของ Codex หลังติดตั้งยังไม่ครบ กรุณาตรวจสอบไฟล์แล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
+        return False
+    print("  - ตรวจส่วน [mcp_servers.rush-search] ใน config.toml แล้วถูกต้อง")
+    if codex_prefix is not None:
+        cli_registered, cli_detail = codex_cli_registered(codex_prefix)
+        if cli_registered is True:
+            print(f"  - ยืนยันด้วย codex mcp list แล้วพบ rush-search ({cli_detail})")
+        elif cli_registered is False:
+            print("  - codex mcp list ยังไม่เห็น rush-search ทั้งที่เขียนไฟล์คอนฟิกแล้ว กรุณาตรวจสอบด้วยคำสั่ง: codex mcp list", file=sys.stderr)
+            return False
+        else:
+            print(f"  - ตรวจสอบด้วย codex mcp list ไม่ได้: {cli_detail}", file=sys.stderr)
+            return False
+    return True
+
+
+def do_install(selected="all"):
+    print("=== ติดตั้ง rush-search เป็น MCP กลาง (OpenCode / Claude Code / Codex) ===")
+    detection = detect_harnesses()
+    if selected != "all" and not detection[selected]["found"]:
+        print(MISSING_MESSAGES[selected], file=sys.stderr)
+        return 1
+    active_harnesses = [
+        harness
+        for harness in HARNESS_ORDER
+        if (selected == "all" or harness == selected) and detection[harness]["found"]
+    ]
+    if not active_harnesses:
+        print(ALL_MISSING_MESSAGE, file=sys.stderr)
         return 1
 
     if BINARY_PATH.is_file():
-        print(f"ขั้นตอนที่ 1/4: พบไฟล์ปฏิบัติการแล้ว - {BINARY_PATH}")
+        print(f"ขั้นตอนที่ 1: พบไฟล์ปฏิบัติการแล้ว - {BINARY_PATH}")
     else:
-        print(f"ขั้นตอนที่ 1/4: ยังไม่มีไฟล์ปฏิบัติการ กำลัง build แบบ release ({BINARY_PATH})")
+        print(f"ขั้นตอนที่ 1: ยังไม่มีไฟล์ปฏิบัติการ กำลัง build แบบ release ({BINARY_PATH})")
         cargo_prefix = resolve_cargo()
         if cargo_prefix is None:
             print(CARGO_MISSING_MESSAGE, file=sys.stderr)
@@ -626,92 +1183,83 @@ def do_install():
             return 1
         print(f"build สำเร็จ - {BINARY_PATH}")
 
-    print("ขั้นตอนที่ 2/4: เตรียมโฟลเดอร์แคชและโฟลเดอร์ดาวน์โหลด")
+    print("ขั้นตอนที่ 2: เตรียมโฟลเดอร์แคชและโฟลเดอร์ดาวน์โหลด")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     print(f"  - {CACHE_DIR}")
     print(f"  - {DOWNLOAD_DIR}")
 
-    print("ขั้นตอนที่ 3/4: ลงทะเบียน MCP กลางของ OpenCode")
-    try:
-        registered, detail = mcp_registered(opencode_prefix)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
-        print(f"ตรวจสอบรายการ MCP ไม่ได้: {error}", file=sys.stderr)
-        print(OPENCODE_MISSING_MESSAGE, file=sys.stderr)
+    results = {}
+    skipped_harnesses = []
+    for harness in HARNESS_ORDER:
+        if selected != "all" and harness != selected:
+            continue
+        info = detection[harness]
+        print(f"--- {HARNESS_LABELS[harness]} ---")
+        if not info["found"]:
+            skipped_harnesses.append(harness)
+            print(f"ข้าม {HARNESS_LABELS[harness]}: ไม่พบในเครื่องนี้ (ติดตั้งภายหลังแล้วรันตัวติดตั้งนี้อีกครั้งได้)")
+            continue
+        if harness == "opencode":
+            results[harness] = install_opencode(info["prefix"])
+        elif harness == "claude":
+            results[harness] = install_claude(info["prefix"])
+        else:
+            results[harness] = install_codex(info["prefix"])
+
+    failed_harnesses = [harness for harness, succeeded in results.items() if not succeeded]
+    if failed_harnesses:
+        failed_labels = ", ".join(HARNESS_LABELS[harness] for harness in failed_harnesses)
+        print(f"ติดตั้งให้ harness ต่อไปนี้ไม่สำเร็จ: {failed_labels} กรุณาดูข้อความผิดพลาดด้านบนแล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
         return 1
-    if registered is True:
-        print(f"  - rush-search ลงทะเบียนไว้แล้ว ข้ามการลงทะเบียนซ้ำ ({detail})")
-    else:
-        if detail and registered is None:
-            print(f"  - ตรวจสอบรายการ MCP ไม่ได้ก่อนลงทะเบียน: {detail}")
-        add_command = opencode_prefix + ["mcp", "add", "rush-search", "--global"]
-        for env_name, env_value in MCP_ENV.items():
-            add_command += ["--env", f"{env_name}={env_value}"]
-        add_command += ["--", str(BINARY_PATH)]
-        print("  - ยังไม่มี rush-search ใน OpenCode กำลังลงทะเบียนแบบ global ...")
-        print("    (ตัวติดตั้งจะไม่ตั้ง RUSH_SEARCH_ALLOW_PRIVATE_HOSTS ค่าเริ่มต้น false ปลอดภัยกว่า)")
-        try:
-            add_result = run_capture(add_command, timeout=180)
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as error:
-            print(f"ลงทะเบียน MCP ไม่สำเร็จ: {error}", file=sys.stderr)
-            print(OPENCODE_MISSING_MESSAGE, file=sys.stderr)
-            return 1
-        add_output = ((add_result.stdout or "") + "\n" + (add_result.stderr or "")).strip()
-        if add_output:
-            print(add_output)
-        if add_result.returncode != 0:
-            print("ลงทะเบียน MCP กลางไม่สำเร็จ กรุณาตรวจสอบว่า OpenCode CLI ใช้งานได้แล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
-            return 1
-        print("  - ลงทะเบียน rush-search แบบ global สำเร็จ")
 
-    print(f"ขั้นตอนที่ 4/4: ปรับคอนฟิกกลางให้บล็อก rush-search มี cwd/pool/protocol - {CONFIG_PATH}")
-    config_existed = CONFIG_PATH.is_file()
-    backup_created = False
-    if config_existed:
-        backup_created = ensure_backup()
-        if backup_created:
-            print(f"  - สำรองคอนฟิกเดิมไว้ที่: {BACKUP_PATH}")
-        elif BACKUP_PATH.exists():
-            print(f"  - มีไฟล์สำรองเดิมอยู่แล้ว คงไฟล์สำรองไว้ไม่เขียนทับ: {BACKUP_PATH}")
-    changed = patch_config_file()
-    if not config_existed:
-        print("  - สร้างไฟล์คอนฟิกกลางใหม่พร้อมบล็อก rush-search แล้ว")
-    elif changed:
-        print("  - ปรับ/เพิ่มเฉพาะ cwd, pool และ protocol ในบล็อก rush-search แล้ว (รักษาค่าคอนฟิกอื่นทั้งหมด)")
-    else:
-        print("  - cwd, pool และ protocol ถูกต้องอยู่แล้ว ไม่มีการแก้ไขไฟล์คอนฟิก")
-    if CONFIG_PATH.is_file():
-        try:
-            final_status = get_rush_status(CONFIG_PATH.read_bytes().decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as error:
-            print(f"ตรวจสอบคอนฟิกหลังติดตั้งไม่ได้: {error}", file=sys.stderr)
-            return 1
-        print_field_status(final_status)
-        if not final_status["block_exists"] or not all(info["ok"] for info in final_status["fields"].values()):
-            print("คอนฟิกหลังติดตั้งยังไม่ครบ กรุณาตรวจสอบไฟล์คอนฟิกแล้วรันตัวติดตั้งนี้อีกครั้ง", file=sys.stderr)
-            return 1
-
-    print("ติดตั้ง rush-search เป็น MCP กลางของ OpenCode สำเร็จ")
+    print("ติดตั้ง rush-search เป็น MCP กลางสำเร็จ")
     print(f"  - ไฟล์ปฏิบัติการ: {BINARY_PATH}")
     print(f"  - โฟลเดอร์แคช: {CACHE_DIR}")
     print(f"  - โฟลเดอร์ดาวน์โหลด: {DOWNLOAD_DIR}")
-    print(f"  - คอนฟิกกลาง: {CONFIG_PATH}")
-    print("หมายเหตุ: ปิดและเปิด OpenCode ใหม่ (หรือเปิดเซสชันใหม่) เพื่อให้โหลด MCP กลางนี้")
+    for harness in HARNESS_ORDER:
+        if harness not in results:
+            continue
+        if harness == "opencode":
+            print(f"  - OpenCode: ลงทะเบียน global แล้ว (คอนฟิกกลาง: {CONFIG_PATH})")
+        elif harness == "claude":
+            print("  - Claude Code: ลงทะเบียนระดับผู้ใช้แล้ว (ตรวจด้วย claude mcp list)")
+        else:
+            print(f"  - Codex: ส่วน [mcp_servers.rush-search] ในไฟล์ {CODEX_CONFIG_PATH}")
+    for harness in skipped_harnesses:
+        print(f"  - {HARNESS_LABELS[harness]}: ข้ามให้เอง (ไม่พบในเครื่องนี้)")
+    print("หมายเหตุ: ปิดและเปิด harness แต่ละตัวใหม่ (หรือเปิดเซสชันใหม่) เพื่อให้โหลด MCP กลางนี้")
+    print("สำหรับ harness อื่น (Cursor / VS Code / Claude Desktop ฯลฯ) ใช้ python scripts/bootstrap.py --snippet เพื่อคัดลอก JSON ไปวางเอง")
     return 0
 
 
 def main(argv=None):
     configure_output()
-    parser = argparse.ArgumentParser(description="ติดตั้ง rush-search เป็น MCP กลางของ OpenCode")
-    parser.add_argument("--check", action="store_true", help="รายงานสถานะโดยไม่แก้อะไร")
+    parser = argparse.ArgumentParser(description="ติดตั้ง rush-search เป็น MCP กลาง (OpenCode / Claude Code / Codex)")
+    parser.add_argument("--check", action="store_true", help="รายงานสถานะแยกตาม harness โดยไม่แก้อะไร")
+    parser.add_argument(
+        "--harness",
+        choices=["all", "opencode", "claude", "codex"],
+        default="all",
+        help="เลือก harness ที่จะติดตั้ง/ตรวจ (ค่าเริ่มต้น all = เฉพาะที่ตรวจพบในเครื่อง)",
+    )
+    parser.add_argument(
+        "--snippet",
+        action="store_true",
+        help="พิมพ์ JSON สำหรับวางใน harness อื่น (Cursor / VS Code / Claude Desktop ฯลฯ) โดยไม่แก้อะไร",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.snippet:
+            return do_snippet()
         if args.check:
-            return do_check()
-        return do_install()
+            return do_check(args.harness)
+        return do_install(args.harness)
     except FileNotFoundError as error:
         print(f"ไม่พบคำสั่งที่จำเป็นสำหรับติดตั้ง: {error}", file=sys.stderr)
         print(OPENCODE_MISSING_MESSAGE, file=sys.stderr)
+        print(CLAUDE_MISSING_MESSAGE, file=sys.stderr)
+        print(CODEX_MISSING_MESSAGE, file=sys.stderr)
         print(CARGO_MISSING_MESSAGE, file=sys.stderr)
         return 1
     except subprocess.TimeoutExpired as error:

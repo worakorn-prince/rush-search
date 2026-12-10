@@ -61,9 +61,12 @@ cargo build --release
 
 ### ติดตั้งแบบกดครั้งเดียว (ทุกโปรเจกต์) — One-click install
 
-Run the one-click installer once and `rush-search` is registered as a global
-OpenCode MCP server, so it is available from every project without editing any
-config file by hand:
+Run the one-click installer once and `rush-search` is registered as a global MCP
+server for every supported harness installed on this machine — OpenCode, Claude
+Code, and Codex — so it is available from every project without editing any
+config file by hand. Harnesses that are not installed on the machine are skipped
+automatically with a Thai message explaining how to install them; the install
+still succeeds for the harnesses that are present.
 
 - **Windows**: double-click `bootstrap.bat` in the repo root (or run
   `.\bootstrap.bat` in PowerShell).
@@ -73,11 +76,38 @@ config file by hand:
   `python3 scripts/bootstrap.py` (macOS/Linux). Add `--check` to only report the
   current status without changing anything.
 
+Supported harnesses:
+
+| Harness | Detected when | Registers via | Verify with |
+|---------|---------------|---------------|-------------|
+| OpenCode (original) | `opencode` on `PATH` | `opencode mcp add rush-search --global`, plus a patch to the global config below | `opencode mcp list` (or `/mcp` in the TUI) |
+| Claude Code | `claude` on `PATH` | `claude mcp add --scope user --transport stdio --env ... rush-search -- <binary>` (skipped if already registered) | `claude mcp list` |
+| Codex | `codex` on `PATH`, or the `~/.codex` folder exists | patches `~/.codex/config.toml` (`[mcp_servers.rush-search]` + env subtable) | `codex mcp list` (when the CLI is present) |
+
+Options:
+
+- `--harness all|opencode|claude|codex` (default `all` = only the harnesses
+  detected on this machine). Naming a harness explicitly that is not installed
+  stops with Thai install instructions and exit code 1; finding no harness at
+  all also exits 1 with install instructions for all three.
+- `--check` reports status per harness (CLI found? registered? what is missing)
+  and changes nothing. In `all` mode a missing harness is reported as skipped,
+  not as an error.
+- `--snippet` prints the standard MCP JSON
+  (`{"mcpServers": {"rush-search": {"command": ..., "args": [], "env": {...}}}}`)
+  for copy-pasting into any other harness (Cursor, VS Code, Claude Desktop,
+  Gemini, etc.) instead of writing into their config files directly.
+
 Prerequisites:
 
 - **Python 3** (`python` or, on Windows, the `py -3` launcher; `python3` on
   macOS/Linux).
-- **OpenCode CLI** (`opencode` on `PATH`; see https://opencode.ai/docs/).
+- **At least one harness**: OpenCode CLI (`opencode` on `PATH`; see
+  https://opencode.ai/docs/), Claude Code CLI (`claude` on `PATH`; see
+  https://docs.claude.com/en/docs/claude-code/setup), or Codex (`codex` on
+  `PATH`, e.g. `npm install -g @openai/codex`, or the Codex desktop app, which
+  provides `~/.codex/config.toml`). A machine without Claude Code and/or Codex
+  is fine — those harnesses are skipped automatically.
 - **Rust toolchain** only for the first build, if `target\release\rush-search.exe`
   (or `target/release/rush-search` on macOS/Linux) does not exist yet.
 
@@ -87,23 +117,39 @@ What the installer does:
   on Windows when that wrapper exists, otherwise `cargo build --release`).
 - Creates `.rush-cache\` (cache + keystore) and `downloads\` in this repo if they
   do not exist yet.
-- Registers `rush-search` once as a **global** MCP server via
-  `opencode mcp add rush-search --global`, with absolute paths for
+- Registers `rush-search` once as a **global** MCP server for each detected
+  harness, with the same environment everywhere: absolute paths for
   `RUSH_SEARCH_CACHE_DIR`, `RUSH_SEARCH_DOWNLOAD_DIR`,
   `RUSH_SEARCH_DOC_SANDBOX_DIR`, `RUSH_SEARCH_KEYSTORE_PATH` and
   `RUSH_SEARCH_LOG_LEVEL=warn`. It deliberately does **not** set
   `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` (the default `false` is safer).
-- Patches the global OpenCode config (`~/.config/opencode/opencode.jsonc`,
-  created if missing) so the `rush-search` block has `"cwd": "<this repo>"`,
-  `"pool": true` and `"protocol": "legacy"`. The previous file is backed up to
-  `opencode.jsonc.bak-bootstrap` first (an existing backup is never overwritten),
-  and all other config values (model, skills, other MCP servers) are preserved.
-- Is idempotent: running it again does not create duplicate servers or fields.
+  - **OpenCode**: `opencode mcp add rush-search --global`, then patches the
+    global OpenCode config (`~/.config/opencode/opencode.jsonc`, created if
+    missing) so the `rush-search` block has `"cwd": "<this repo>"`,
+    `"pool": true` and `"protocol": "legacy"`. The previous file is backed up to
+    `opencode.jsonc.bak-bootstrap` first (an existing backup is never
+    overwritten), and all other config values (model, skills, other MCP
+    servers) are preserved.
+  - **Claude Code**: checks `claude mcp list` first and registers at user scope
+    (`--scope user`, usable from every project) only if `rush-search` is not
+    already there. On Windows the `.cmd`/`.bat` shim is wrapped with `cmd /c`.
+  - **Codex**: writes the `[mcp_servers.rush-search]` section (with `command`
+    and `cwd`) plus the `[mcp_servers.rush-search.env]` subtable into
+    `~/.codex/config.toml`, replacing only that section when it already exists.
+    The previous file is backed up to `config.toml.bak-bootstrap` first (an
+    existing backup is never overwritten) and every other value — including
+    other MCP servers — is preserved. When the `codex` CLI is present the
+    result is verified with `codex mcp list`.
+- Is idempotent: running it again does not create duplicate servers, sections,
+  or fields in any harness.
 
-To remove the one-click install, delete the `rush-search` entry from
-`~/.config/opencode/opencode.jsonc` (the entry under `mcp.servers` on this
-machine's config format), restart OpenCode, and optionally delete this repo's
-`.rush-cache\` and `downloads\` folders.
+To remove the one-click install, delete the `rush-search` entry from each
+harness you registered it with — the OpenCode global config
+(`~/.config/opencode/opencode.jsonc`, the entry under `mcp.servers` on this
+machine's config format), Claude Code (`claude mcp remove rush-search`), and
+Codex (the `[mcp_servers.rush-search]` sections in `~/.codex/config.toml`) —
+restart that harness, and optionally delete this repo's `.rush-cache\` and
+`downloads\` folders.
 
 ### Run the server (stdio transport)
 
