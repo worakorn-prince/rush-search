@@ -9,9 +9,10 @@ content of pages, and caches results locally.
 
 ## Features (MVP)
 
-- **Search**: concurrent fan-out to DuckDuckGo, Bing and Mojeek, fused with
-  Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per
-  engine. Circuit breaker + fallback-engine rescue when a primary engine fails.
+- **Search**: concurrent fan-out to DuckDuckGo, Bing, Mojeek, Wikipedia,
+  arXiv and Crossref, fused with Reciprocal Rank Fusion (RRF), deduplicated,
+  filtered, and attributed per engine. Circuit breaker + fallback-engine rescue
+  when a primary engine fails.
 - **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
   reader-mode extraction, content hashing and SQLite caching.
 - **Fetch batch**: concurrent multi-URL fetch (max 50 URLs).
@@ -137,8 +138,10 @@ Tool argument notes:
   alphanumerics plus `.`/`-`/`_`, ≤ 100 chars).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
-  `other`. The current engines (DuckDuckGo, Bing, Mojeek) tag every result as
-  `web`, so filtering on another category returns no results.
+  `other`. The default pool covers three category groups: DuckDuckGo, Bing and
+  Mojeek tag every result as `web`, Wikipedia tags its results as `reference`,
+  and arXiv and Crossref tag theirs as `academic`. Filtering on a category no
+  engine produces (for example `news`) returns no results.
 - `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
   (anything else is treated as `"ทั้งหมด"` / all).
 - `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value

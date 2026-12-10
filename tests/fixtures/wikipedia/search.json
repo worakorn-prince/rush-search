@@ -1,0 +1,35 @@
+{
+  "batchcomplete": "",
+  "continue": {
+    "sroffset": 3,
+    "continue": "-||"
+  },
+  "query": {
+    "searchinfo": {
+      "totalhits": 4210
+    },
+    "search": [
+      {
+        "ns": 0,
+        "title": "Rust (programming language)",
+        "pageid": 1201310,
+        "snippet": "<span class=\"searchmatch\">Rust</span> is a general-purpose programming language emphasizing performance, type safety and concurrency. It enforces memory safety without a garbage collector.",
+        "timestamp": "2024-05-01T12:34:56Z"
+      },
+      {
+        "ns": 0,
+        "title": "Memory safety",
+        "pageid": 998877,
+        "snippet": "Memory safety is the state of being protected from various software bugs and security vulnerabilities when dealing with <span class=\"searchmatch\">memory</span> access, such as buffer overflows and dangling pointers.",
+        "timestamp": "2023-11-20T08:15:00Z"
+      },
+      {
+        "ns": 0,
+        "title": "Comparison of programming languages",
+        "pageid": 554433,
+        "snippet": "This comparison table covers general-purpose <span class=\"searchmatch\">programming</span> <span class=\"searchmatch\">languages</span>,\n    including compiled, interpreted and scripting languages.",
+        "timestamp": "2022-02-03T21:00:00Z"
+      }
+    ]
+  }
+}

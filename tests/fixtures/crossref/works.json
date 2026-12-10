@@ -1,0 +1,76 @@
+{
+  "status": "ok",
+  "message-type": "work-list",
+  "message-version": "1.0.0",
+  "message": {
+    "total-results": 187,
+    "items": [
+      {
+        "DOI": "10.1145/0000001.0000002",
+        "title": [
+          "A Survey of Memory-Safe Systems Programming Languages"
+        ],
+        "abstract": "<jats:p>We review memory-safe systems languages and compare their <jats:italic>borrow checking</jats:italic> guarantees with manual memory management.</jats:p>",
+        "published": {
+          "date-parts": [
+            [
+              2023,
+              6,
+              14
+            ]
+          ]
+        },
+        "container-title": [
+          "ACM Computing Surveys"
+        ],
+        "URL": "https://dl.example.org/doi/10.1145/0000001.0000002",
+        "author": [
+          {
+            "family": "Lovelace",
+            "given": "Ada"
+          },
+          {
+            "family": "Hopper",
+            "given": "Grace"
+          }
+        ]
+      },
+      {
+        "DOI": "10.1000/synthetic.article.2",
+        "title": [
+          "Concurrent Data Structures with Lock-Free Queues"
+        ],
+        "published": {
+          "date-parts": [
+            [
+              2022,
+              11
+            ]
+          ]
+        },
+        "container-title": [
+          "Journal of Synthetic Systems"
+        ],
+        "author": [
+          {
+            "family": "Liskov",
+            "given": "Barbara"
+          }
+        ]
+      },
+      {
+        "DOI": "10.9999/synthetic.article.3",
+        "author": [
+          {
+            "family": "Hamilton",
+            "given": "Margaret"
+          },
+          {
+            "family": "Kay",
+            "given": "Alan"
+          }
+        ]
+      }
+    ]
+  }
+}

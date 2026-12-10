@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link href="http://arxiv.org/api/query?search_query=all:rust" rel="self" type="application/atom+xml"/>
+  <title type="html">ArXiv Query: search_query=all:rust</title>
+  <id>http://arxiv.org/api/syntheticFixtureFeed</id>
+  <updated>2024-05-02T00:00:00-04:00</updated>
+  <opensearch:totalResults xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">3</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/2401.00001v1</id>
+    <updated>2024-01-01T18:20:30Z</updated>
+    <published>2024-01-01T18:20:30Z</published>
+    <title>Ownership Without Garbage Collection: A Survey of Borrow Checking</title>
+    <summary>  We survey borrow-checking algorithms for systems languages and show how
+    a region-based analysis can be combined with algebraic data types.   </summary>
+    <author>
+      <name>Ada Lovelace</name>
+    </author>
+    <author>
+      <name>Grace Hopper</name>
+    </author>
+    <link href="http://arxiv.org/abs/2401.00001v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.00001v1" rel="related" type="application/pdf"/>
+    <category term="cs.PL" scheme="http://arxiv.org/schemas/atom"/>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.PL" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2402.00002v2</id>
+    <updated>2024-02-10T09:00:00Z</updated>
+    <published>2024-02-10T09:00:00Z</published>
+    <title>Zero-Copy Parsing for Network Protocols &amp; Binary Formats</title>
+    <summary>A zero-copy parser is described that keeps payloads in place and validates frames with a small state machine.</summary>
+    <author>
+      <name>Barbara Liskov</name>
+    </author>
+    <link href="http://arxiv.org/abs/2402.00002v2" rel="alternate" type="text/html"/>
+    <category term="cs.NI" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+  <entry>
+    <id>https://arxiv.org/abs/2403.00003v1</id>
+    <updated>2024-03-05T12:00:00Z</updated>
+    <published>2024-03-05T12:00:00Z</published>
+    <title>Async Runtimes and Cooperative Scheduling in Practice</title>
+    <summary>We benchmark cooperative schedulers across workloads and measure tail latency under contention.</summary>
+    <author>
+      <name>Margaret Hamilton</name>
+    </author>
+    <link href="https://arxiv.org/abs/2403.00003v1" rel="alternate" type="text/html"/>
+    <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+</feed>

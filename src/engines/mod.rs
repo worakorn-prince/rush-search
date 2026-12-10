@@ -4,15 +4,21 @@
 //! engine concurrently, bounded by a `tokio::sync::Semaphore`, and returns
 //! per-engine outcomes so one failing engine never fails the whole search.
 
+pub mod arxiv;
 pub mod base;
 pub mod bing;
+pub mod crossref;
 pub mod duckduckgo;
 pub mod mojeek;
+pub mod wikipedia;
 
+pub use arxiv::ArxivEngine;
 pub use base::{Engine, SearchResult, normalize_url};
 pub use bing::BingEngine;
+pub use crossref::CrossrefEngine;
 pub use duckduckgo::DuckDuckGoEngine;
 pub use mojeek::MojeekEngine;
+pub use wikipedia::WikipediaEngine;
 
 use crate::categories::SearchFilters;
 use crate::config::AppConfig;
@@ -42,7 +48,8 @@ impl EngineRegistry {
         }
     }
 
-    /// The default engine pool with DuckDuckGo, Bing, and Mojeek.
+    /// The default engine pool: DuckDuckGo, Bing, Mojeek (web), Wikipedia
+    /// (reference), and arXiv / Crossref (academic).
     pub fn default_pool() -> Self {
         let config = AppConfig::default();
         let client = Client::builder()
@@ -56,6 +63,9 @@ impl EngineRegistry {
             Arc::new(DuckDuckGoEngine::new(Arc::clone(&fetcher))),
             Arc::new(BingEngine::new(Arc::clone(&fetcher))),
             Arc::new(MojeekEngine::new(Arc::clone(&fetcher))),
+            Arc::new(WikipediaEngine::new(Arc::clone(&fetcher))),
+            Arc::new(ArxivEngine::new(Arc::clone(&fetcher))),
+            Arc::new(CrossrefEngine::new(Arc::clone(&fetcher))),
         ];
 
         Self { engines }
@@ -295,17 +305,27 @@ mod tests {
     }
 
     #[test]
-    fn test_default_pool_has_three_engines() {
+    fn test_default_pool_contains_expected_engines() {
         let registry = EngineRegistry::default_pool();
         assert!(!registry.is_empty());
-        assert_eq!(registry.len(), 3);
-        let names = registry.list();
-        assert!(names.contains(&"duckduckgo"));
-        assert!(names.contains(&"bing"));
-        assert!(names.contains(&"mojeek"));
+        assert_eq!(registry.len(), 6);
+        assert_eq!(
+            registry.list(),
+            vec![
+                "duckduckgo",
+                "bing",
+                "mojeek",
+                "wikipedia",
+                "arxiv",
+                "crossref"
+            ]
+        );
         assert!(registry.get("duckduckgo").is_some());
         assert!(registry.get("bing").is_some());
         assert!(registry.get("mojeek").is_some());
+        assert!(registry.get("wikipedia").is_some());
+        assert!(registry.get("arxiv").is_some());
+        assert!(registry.get("crossref").is_some());
         assert!(registry.get("nonexistent").is_none());
     }
 
