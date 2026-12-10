@@ -90,7 +90,9 @@ fn wait_exit(mut child: std::process::Child, timeout: Duration, rx: &mpsc::Recei
 /// Locate the built binary. The binary name contains a hyphen, so the
 /// `CARGO_BIN_EXE_*` variable has to be read at runtime.
 fn server_binary() -> String {
-    match std::env::var("CARGO_BIN_EXE_rush-search") {
+    match std::env::var("CARGO_BIN_EXE_rush-search")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_RUSH_SEARCH"))
+    {
         Ok(b) => b,
         Err(_) => {
             let manifest_dir =
@@ -98,7 +100,11 @@ fn server_binary() -> String {
             std::path::Path::new(&manifest_dir)
                 .join("target")
                 .join("debug")
-                .join("rush-search.exe")
+                .join(if cfg!(windows) {
+                    "rush-search.exe"
+                } else {
+                    "rush-search"
+                })
                 .to_string_lossy()
                 .into_owned()
         }
