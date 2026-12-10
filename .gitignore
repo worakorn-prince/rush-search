@@ -19,3 +19,20 @@
 
 # Evidence / scratch
 evidence/
+
+# Runtime data (cache, downloads, secrets in keystore)
+.rush-cache/
+downloads/
+
+# Python (bootstrap script)
+__pycache__/
+*.pyc
+.venv/
+
+# Logs & backups
+*.log
+*.bak*
+*~
+
+# OS junk
+.DS_Store
