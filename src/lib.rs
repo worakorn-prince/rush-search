@@ -16,7 +16,9 @@ pub mod fetcher;
 pub mod formatting;
 pub mod health;
 pub mod httpfetch;
+pub mod keystore;
 pub mod paper_graph;
+pub mod prewarm;
 pub mod ratelimit;
 pub mod reader;
 pub mod research;
@@ -46,10 +48,12 @@ pub use fetcher::{FetchedPage, Fetcher};
 pub use formatting::OutputFormat;
 pub use health::{CircuitBreaker, CircuitState};
 pub use httpfetch::HttpFetcher;
+pub use keystore::Keystore;
 pub use paper_graph::{
     Direction, PaperGraph, PaperGraphOptions, PaperNode, fetch_paper_graph, format_paper_graph,
     parse_work, resolve_identifier,
 };
+pub use prewarm::PrewarmReport;
 pub use ratelimit::TokenBucket;
 pub use reader::{ReaderOutput, extract_main_content};
 pub use research::{ResearchItem, ResearchOptions, format_research, research};

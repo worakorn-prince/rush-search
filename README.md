@@ -199,6 +199,40 @@ Tool argument notes:
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
   store is LRU-evicted to `cache_max_size_mb` (default 500 MB) after writes.
 
+## Keystore (credentials)
+
+The keystore holds `key → value` string pairs in a JSON file (default
+`.rush-cache/keystore.json`, configurable via `RUSH_SEARCH_KEYSTORE_PATH`). The
+file is hot-reloaded automatically when its modification time changes, and is
+written atomically (temp file + rename) so a crash never leaves a half-written
+file.
+
+Current mapping:
+
+| Key | Environment variable |
+|-----|----------------------|
+| `github_token` | `RUSH_SEARCH_GITHUB_TOKEN` |
+
+Resolution order: the environment variable wins if set and non-empty; otherwise
+the value from the keystore file is used. Secret values are never logged.
+
+Example keystore file:
+
+```json
+{
+  "github_token": "ghp_...your-token..."
+}
+```
+
+## GitHub rate limits
+
+GitHub is queried anonymously by default, which GitHub throttles aggressively
+(roughly 10 requests/minute per IP). Set `RUSH_SEARCH_GITHUB_TOKEN` (or the
+`github_token` entry in the keystore) to send an authenticated
+`Authorization: Bearer` request, which gives a substantially higher rate limit
+and more reliable results. When no token is configured the engine still works
+unauthenticated; failures are contained per engine by the circuit breaker.
+
 ## Configuration reference
 
 | Variable | Default | Meaning |
@@ -221,6 +255,9 @@ Tool argument notes:
 | `RUSH_SEARCH_MAX_DOC_BYTES` | `20971520` | Maximum bytes per `read_doc` call (20 MiB). |
 | `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for OpenAlex API requests used by `paper_graph`. |
 | `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
+| `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
+| `RUSH_SEARCH_GITHUB_TOKEN` | *(unset)* | GitHub personal access token. When set, the `github` engine sends `Authorization: Bearer` and gets a higher rate limit. Takes precedence over the keystore `github_token` entry. |
+| `RUSH_SEARCH_PREWARM` | `true` | When `true`, the server cleans expired cache entries and enforces the size limit on startup. Never fails server start. |
 | `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. |
 | `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. |
 | `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Reserved for the phase-2 browser backend. |

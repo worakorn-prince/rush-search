@@ -9,6 +9,7 @@
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::url_safety::is_safe_url;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::time::Duration;
 use url::Url;
 
@@ -124,11 +125,33 @@ impl HttpFetcher {
     /// [`Url::join`]. A 3xx response without a `Location` header is returned
     /// as-is so the caller reports it as an HTTP error.
     async fn send_with_redirects(&self, url: &str) -> Result<reqwest::Response, AppError> {
+        self.send_redirects_inner(url, None).await
+    }
+
+    /// Validate and follow redirects manually, optionally attaching headers to
+    /// every hop. Every hop is checked with [`is_safe_url`] before a request
+    /// is sent. When a redirect crosses to a different host/port,
+    /// `authorization` and `cookie` headers are dropped for the next hop to
+    /// avoid leaking credentials.
+    async fn send_redirects_inner(
+        &self,
+        url: &str,
+        headers: Option<&[(&str, &str)]>,
+    ) -> Result<reqwest::Response, AppError> {
+        let initial_headers = match headers {
+            Some(h) => Some(Self::build_header_map(h)?),
+            None => None,
+        };
         let mut current = url.to_string();
+        let mut current_headers = initial_headers.clone();
         for _ in 0..=MAX_REDIRECTS {
             // Guard every hop before sending anything.
             is_safe_url(&current, &self.config)?;
-            let response = self.client.get(&current).send().await?;
+            let mut request = self.client.get(&current);
+            if let Some(ref hm) = current_headers {
+                request = request.headers(hm.clone());
+            }
+            let response = request.send().await?;
             let status = response.status();
             let is_redirect = matches!(
                 status,
@@ -155,7 +178,21 @@ impl HttpFetcher {
                     "invalid redirect target '{location}' from '{current}': {e}"
                 ))
             })?;
-            tracing::debug!(from = %current, to = %next, "following redirect");
+            // Drop credential headers on cross-host/port redirects.
+            let current_url = Url::parse(&current).map_err(|e| {
+                AppError::FetchError(format!("invalid redirect base URL '{current}': {e}"))
+            })?;
+            let cross_host =
+                current_url.host_str() != next.host_str() || current_url.port() != next.port();
+            if cross_host {
+                if let Some(hm) = &mut current_headers {
+                    hm.retain(|name, _| {
+                        let n = name.as_str().to_ascii_lowercase();
+                        n != "authorization" && n != "cookie"
+                    });
+                }
+            }
+            tracing::debug!(from = %current, to = %next, cross_host, "following redirect");
             current = next.to_string();
         }
         Err(AppError::FetchError(format!(
@@ -163,14 +200,27 @@ impl HttpFetcher {
         )))
     }
 
-    /// Fetch `url` as text.
-    ///
-    /// Rejects non-success statuses and non-text content types, decodes the
-    /// body according to the declared charset and truncates the result to
-    /// `max_content_chars` characters.
-    pub async fn fetch_text(&self, url: &str) -> Result<String, AppError> {
-        tracing::debug!(url, "fetch_text: requesting");
-        let response = self.send_with_redirects(url).await?;
+    /// Build a [`HeaderMap`] from a list of `(name, value)` pairs.
+    fn build_header_map(headers: &[(&str, &str)]) -> Result<HeaderMap, AppError> {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| AppError::FetchError(format!("invalid header name '{name}': {e}")))?;
+            let value = HeaderValue::from_str(value).map_err(|e| {
+                AppError::FetchError(format!("invalid header value '{value}': {e}"))
+            })?;
+            map.insert(name, value);
+        }
+        Ok(map)
+    }
+
+    /// Process a successful text response: status check, content-type guard,
+    /// charset decode and truncation.
+    async fn process_text_response(
+        &self,
+        response: reqwest::Response,
+        url: &str,
+    ) -> Result<String, AppError> {
         let status = response.status();
         if !status.is_success() {
             return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
@@ -196,6 +246,34 @@ impl HttpFetcher {
             "fetch_text: done"
         );
         Ok(text)
+    }
+
+    /// Fetch `url` as text.
+    ///
+    /// Rejects non-success statuses and non-text content types, decodes the
+    /// body according to the declared charset and truncates the result to
+    /// `max_content_chars` characters.
+    pub async fn fetch_text(&self, url: &str) -> Result<String, AppError> {
+        tracing::debug!(url, "fetch_text: requesting");
+        let response = self.send_redirects_inner(url, None).await?;
+        self.process_text_response(response, url).await
+    }
+
+    /// Fetch `url` as text with custom headers attached to every redirect hop.
+    ///
+    /// Uses the same manual redirect loop as [`send_with_redirects`], so every
+    /// hop is validated by the SSRF guard. Headers such as `Authorization` and
+    /// `Accept` are forwarded on same-host hops; when a redirect crosses to a
+    /// different host or port, `authorization` and `cookie` headers are
+    /// stripped for the next hop to avoid leaking credentials.
+    pub async fn fetch_text_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<String, AppError> {
+        tracing::debug!(url, "fetch_text_with_headers: requesting");
+        let response = self.send_redirects_inner(url, Some(headers)).await?;
+        self.process_text_response(response, url).await
     }
 
     /// Fetch `url` as text, returning the decoded body and the declared content type.
@@ -678,5 +756,88 @@ mod tests {
             }
             other => panic!("expected FetchError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_headers_forwarded_same_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let has_auth = String::from_utf8_lossy(&buf)
+                    .to_ascii_lowercase()
+                    .contains("authorization");
+                let body = if has_auth { b"auth:yes" } else { b"auth:no " };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        let url = format!("http://{addr}/page");
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        let fetcher = test_fetcher_with_config(&config);
+        let text = fetcher
+            .fetch_text_with_headers(&url, &[("Authorization", "Bearer test-token")])
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(text, "auth:yes");
+    }
+
+    #[tokio::test]
+    async fn test_authorization_dropped_on_cross_host_redirect() {
+        // Server B on port 2: echoes whether Authorization was received.
+        let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr_b = listener_b.local_addr().expect("local addr");
+        let target_b = format!("http://{addr_b}/page");
+        // Server A on port 1: 302 redirects to B (different port => cross-host).
+        let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr_a = listener_a.local_addr().expect("local addr");
+        let location_b = target_b.clone();
+
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_b.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let has_auth = String::from_utf8_lossy(&buf)
+                    .to_ascii_lowercase()
+                    .contains("authorization");
+                let body = if has_auth { b"auth:yes" } else { b"auth:no " };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_a.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location_b}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr_a}/page");
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        let fetcher = test_fetcher_with_config(&config);
+        let text = fetcher
+            .fetch_text_with_headers(&url, &[("Authorization", "Bearer secret")])
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(text.trim(), "auth:no");
     }
 }

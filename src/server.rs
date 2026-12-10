@@ -24,6 +24,7 @@ use crate::httpfetch::HttpFetcher;
 use crate::paper_graph::{
     Direction, PaperGraphOptions, fetch_paper_graph, format_paper_graph, resolve_identifier,
 };
+use crate::prewarm::prewarm;
 use crate::ratelimit::TokenBucket;
 use crate::research::{ResearchOptions, format_research};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -61,6 +62,13 @@ impl AppServer {
 
         // Create cache
         let cache = Arc::new(Cache::new(&config)?);
+
+        // Startup prewarm (never fails the server start)
+        if config.cache.prewarm_enabled {
+            if let Err(e) = prewarm(&cache) {
+                tracing::warn!(error = %e, "cache prewarm failed, continuing without prewarm");
+            }
+        }
 
         // Create fetcher (owns its own redirect-safe HTTP client)
         let fetcher = Arc::new(Fetcher::new(&config, Arc::clone(&cache))?);

@@ -22,6 +22,13 @@ pub struct CacheConfig {
     pub cache_dir: PathBuf,
     pub cache_ttl_seconds: u64,
     pub cache_max_size_mb: u64,
+    pub prewarm_enabled: bool,
+}
+
+/// Keystore settings: path to the JSON keystore file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KeystoreConfig {
+    pub path: PathBuf,
 }
 
 /// Engine settings.
@@ -82,6 +89,7 @@ pub struct AppConfig {
     pub safety: SafetyConfig,
     pub agent: AgentConfig,
     pub paper: PaperConfig,
+    pub keystore: KeystoreConfig,
 }
 
 impl Default for AppConfig {
@@ -92,6 +100,7 @@ impl Default for AppConfig {
                 cache_dir: PathBuf::from(".rush-cache"),
                 cache_ttl_seconds: 86400,
                 cache_max_size_mb: 500,
+                prewarm_enabled: true,
             },
             engines: EnginesConfig {
                 default_engines: vec![
@@ -128,6 +137,9 @@ impl Default for AppConfig {
             },
             paper: PaperConfig {
                 openalex_base_url: "https://api.openalex.org".to_string(),
+            },
+            keystore: KeystoreConfig {
+                path: PathBuf::from(".rush-cache/keystore.json"),
             },
         }
     }
@@ -285,6 +297,21 @@ impl AppConfig {
             if !trimmed.is_empty() {
                 config.paper.openalex_base_url = trimmed.to_string();
             }
+        }
+
+        // --- Keystore ---
+        if let Some(v) = get("RUSH_SEARCH_KEYSTORE_PATH") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.keystore.path = PathBuf::from(trimmed);
+            }
+        }
+
+        // --- Prewarm ---
+        if let Some(v) = get("RUSH_SEARCH_PREWARM") {
+            config.cache.prewarm_enabled = v
+                .parse()
+                .map_err(|e| AppError::ConfigError(format!("invalid RUSH_SEARCH_PREWARM: {e}")))?;
         }
 
         tracing::debug!(config = ?config, "loaded app configuration");
@@ -527,5 +554,55 @@ mod tests {
         )
         .expect("empty openalex base url should keep default");
         assert_eq!(config.paper.openalex_base_url, "https://api.openalex.org");
+    }
+
+    #[test]
+    fn test_keystore_config_default_path() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(
+            config.keystore.path,
+            PathBuf::from(".rush-cache/keystore.json")
+        );
+    }
+
+    #[test]
+    fn test_keystore_config_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_KEYSTORE_PATH", "D:/rush-cache/keystore.json")]).into_iter(),
+        )
+        .expect("keystore path override should load");
+        assert_eq!(
+            config.keystore.path,
+            PathBuf::from("D:/rush-cache/keystore.json")
+        );
+    }
+
+    #[test]
+    fn test_prewarm_enabled_default_true() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert!(config.cache.prewarm_enabled);
+    }
+
+    #[test]
+    fn test_prewarm_enabled_env_override() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[("RUSH_SEARCH_PREWARM", "false")]).into_iter())
+                .expect("prewarm override should load");
+        assert!(!config.cache.prewarm_enabled);
+    }
+
+    #[test]
+    fn test_invalid_prewarm_env_returns_app_error() {
+        let result =
+            AppConfig::from_env_vars(env_map(&[("RUSH_SEARCH_PREWARM", "not-a-bool")]).into_iter());
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_PREWARM"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
     }
 }

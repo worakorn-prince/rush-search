@@ -30,6 +30,7 @@ use crate::categories::SearchFilters;
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
+use crate::keystore::Keystore;
 use futures::future::join_all;
 use reqwest::Client;
 use std::sync::Arc;
@@ -65,6 +66,7 @@ impl EngineRegistry {
             .build()
             .expect("reqwest client builds");
         let fetcher = Arc::new(HttpFetcher::new(client, &config));
+        let keystore = Arc::new(Keystore::new(config.keystore.path.clone()));
 
         let engines: Vec<Arc<dyn Engine>> = vec![
             Arc::new(DuckDuckGoEngine::new(Arc::clone(&fetcher))),
@@ -75,7 +77,10 @@ impl EngineRegistry {
             Arc::new(CrossrefEngine::new(Arc::clone(&fetcher))),
             Arc::new(OpenAlexEngine::new(Arc::clone(&fetcher))),
             Arc::new(PubMedEngine::new(Arc::clone(&fetcher))),
-            Arc::new(GitHubEngine::new(Arc::clone(&fetcher))),
+            Arc::new(GitHubEngine::new(
+                Arc::clone(&fetcher),
+                Arc::clone(&keystore),
+            )),
         ];
 
         Self { engines }

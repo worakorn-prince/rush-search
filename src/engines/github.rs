@@ -5,21 +5,41 @@ use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::{Engine, SearchResult};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
+use crate::keystore::Keystore;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// GitHub repository search (unauthenticated rate limits).
+/// GitHub repository search (authenticated via `RUSH_SEARCH_GITHUB_TOKEN` or
+/// keystore `github_token`).
 #[derive(Debug, Clone)]
 pub struct GitHubEngine {
     fetcher: Arc<HttpFetcher>,
+    keystore: Arc<Keystore>,
 }
 
 impl GitHubEngine {
-    /// Create a new GitHub engine with the given HTTP fetcher.
-    pub fn new(fetcher: Arc<HttpFetcher>) -> Self {
-        Self { fetcher }
+    /// Create a new GitHub engine with the given HTTP fetcher and keystore.
+    pub fn new(fetcher: Arc<HttpFetcher>, keystore: Arc<Keystore>) -> Self {
+        Self { fetcher, keystore }
+    }
+
+    /// Build the HTTP headers to send with GitHub API requests.
+    ///
+    /// Returns an empty vec when no token is configured (unauthenticated).
+    pub(crate) fn build_headers(&self) -> Vec<(String, String)> {
+        let Some(token) = self.keystore.get("github_token") else {
+            return Vec::new();
+        };
+        vec![
+            ("Authorization".to_string(), format!("Bearer {token}")),
+            (
+                "Accept".to_string(),
+                "application/vnd.github+json".to_string(),
+            ),
+            ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
+        ]
     }
 }
 
@@ -70,7 +90,7 @@ impl Engine for GitHubEngine {
     }
 
     fn description(&self) -> &str {
-        "GitHub repository search (unauthenticated rate limits)"
+        "GitHub repository search (authenticated via RUSH_SEARCH_GITHUB_TOKEN or keystore github_token)"
     }
 
     fn build_url(
@@ -136,7 +156,15 @@ impl Engine for GitHubEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
+            let headers = self.build_headers();
+            let header_refs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let response = self
+                .fetcher
+                .fetch_text_with_headers(&url, &header_refs)
+                .await?;
             let mut results = self.parse(&response);
             results.truncate(max_results);
             Ok(results)
@@ -160,7 +188,10 @@ mod tests {
             .build()
             .expect("client builds");
         let fetcher = Arc::new(HttpFetcher::new(client, &AppConfig::default()));
-        GitHubEngine::new(fetcher)
+        let keystore = Arc::new(Keystore::new(std::path::PathBuf::from(
+            ".rush-cache/test-keystore.json",
+        )));
+        GitHubEngine::new(fetcher, keystore)
     }
 
     #[test]
@@ -264,5 +295,44 @@ mod tests {
         assert_eq!(results[0].snippet, "Rust · 10 stars");
         assert_eq!(results[1].snippet, "0 stars");
         assert_eq!(results[2].snippet, "Has a description");
+    }
+
+    #[test]
+    fn test_build_headers_without_token_empty() {
+        let engine = test_engine();
+        assert!(engine.build_headers().is_empty());
+    }
+
+    #[test]
+    fn test_build_headers_with_token_contains_auth() {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("client builds");
+        let fetcher = Arc::new(HttpFetcher::new(client, &AppConfig::default()));
+        let keystore = Arc::new(Keystore::new(std::path::PathBuf::from(
+            ".rush-cache/test-keystore2.json",
+        )));
+        keystore.set("github_token", "ghp_test123").unwrap();
+        let engine = GitHubEngine::new(fetcher, keystore);
+        let headers = engine.build_headers();
+        let headers: Vec<(String, String)> = headers;
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == "Bearer ghp_test123")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Accept" && v == "application/vnd.github+json")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "X-GitHub-Api-Version" && v == "2022-11-28")
+        );
+        // Secret must not leak into the test itself (values are only compared structurally).
+        assert_eq!(headers.len(), 3);
     }
 }
