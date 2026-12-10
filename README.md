@@ -155,11 +155,11 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 ## ⚠️ Known limitations
 
 > [!IMPORTANT]
-> - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources.
+> - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources; pass `force_browser: true` on a fetch call to render that page in the browser instead of the HTTP heuristic.
 > - **Admin page has no authentication** — it is loopback-only and disabled by default; do not expose it beyond loopback.
 > - **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
-> - **PDF/DOCX extraction is basic** — only the embedded text layer is read; scanned PDFs have no OCR support.
-> - **FTS5 does not segment Thai text written without spaces** — whitespace tokenization means contiguous Thai words are indexed as one long token, so per-word `cache_search` queries can miss.
+> - **PDF/DOCX extraction is basic** — the embedded text layer is read first; scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed.
+> - **Thai cache search is word-segmented** — contiguous Thai text is segmented at index time and queries are matched as ordered phrases, with a tone-insensitive fallback when a query's tone marks are wrong.
 > - **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
 > - **Semantic Scholar and GDELT are keyless best-effort** — both are queried without API keys and may be rate-limited or throttled by their providers; expect occasional empty results or HTTP 429s from these two engines under load.
 

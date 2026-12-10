@@ -15,8 +15,10 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::url_safety::is_safe_url;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
+use tokio::sync::Semaphore;
 
 /// List of browser executable names tried (in order) when `chromium_path` is
 /// unset, searching the system `PATH`. Windows standard install paths are also
@@ -53,14 +55,23 @@ const MACOS_BROWSER_PATHS: [&str; 4] = [
 pub struct BrowserRenderer {
     config: crate::config::BrowserConfig,
     safety: crate::config::SafetyConfig,
+    semaphore: Arc<Semaphore>,
 }
 
 impl BrowserRenderer {
     /// Create a renderer from application configuration.
+    ///
+    /// Concurrent renders are bounded by a semaphore sized to
+    /// `browser.pool_size` clamped to `1..=8`, so a misconfigured pool size
+    /// can neither deadlock every render (0) nor spawn unbounded browsers.
     pub fn new(config: &AppConfig) -> Self {
+        let permits = usize::try_from(config.browser.pool_size)
+            .unwrap_or(usize::MAX)
+            .clamp(1, 8);
         Self {
             config: config.browser.clone(),
             safety: config.safety.clone(),
+            semaphore: Arc::new(Semaphore::new(permits)),
         }
     }
 
@@ -116,17 +127,50 @@ impl BrowserRenderer {
         let max_bytes = self.safety.max_content_chars.saturating_mul(4);
         let timeout = std::time::Duration::from_secs(self.config.timeout_seconds);
 
-        let mut child = TokioCommand::new(&executable)
-            .args(&args)
+        // Bound concurrent browsers: wait for a permit before spawning and
+        // hold it until this render finishes on every path (success, error
+        // and timeout all drop the permit when the function returns).
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::FetchError("browser semaphore closed".to_string()))?;
+
+        // Batch wrappers (.cmd/.bat) cannot be spawned directly on Windows;
+        // route them through cmd.exe. Real browsers are .exe files and take
+        // the direct path unchanged.
+        let ext = executable
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut command = if ext == "cmd" || ext == "bat" {
+            let mut c = TokioCommand::new("cmd.exe");
+            c.arg("/c").arg(&executable).args(&args);
+            c
+        } else {
+            let mut c = TokioCommand::new(&executable);
+            c.args(&args);
+            c
+        };
+        let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| AppError::FetchError(format!("failed to spawn browser: {e}")))?;
 
-        let mut stderr = String::new();
-        if let Some(mut stderr_handle) = child.stderr.take() {
-            let _ = stderr_handle.read_to_string(&mut stderr).await;
-        }
+        // Drain stderr concurrently so a chatty browser cannot block on a
+        // full stderr pipe while nobody reads stdout (and vice versa).
+        let mut stderr_handle = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            if let Some(mut handle) = stderr_handle.take() {
+                let mut text = String::new();
+                let _ = handle.read_to_string(&mut text).await;
+                text
+            } else {
+                String::new()
+            }
+        });
 
         let timeout_result = tokio::time::timeout(timeout, async {
             let mut stdout = child
@@ -148,14 +192,20 @@ impl BrowserRenderer {
 
         let (status, bytes) = match timeout_result {
             Ok(Ok(result)) => result,
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = stderr_task.await;
+                return Err(e);
+            }
             Err(_elapsed) => {
                 let _ = child.kill().await;
+                let _ = stderr_task.await;
                 return Err(AppError::FetchError(format!(
                     "browser render timed out after {timeout:?}"
                 )));
             }
         };
+        let stderr = stderr_task.await.unwrap_or_default();
 
         if !status.success() {
             let detail = if stderr.is_empty() {
@@ -289,6 +339,33 @@ mod tests {
             AppError::UnsafeURLError(_) => {}
             other => panic!("expected UnsafeURLError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_semaphore_clamps_pool_size() {
+        for (pool_size, expected) in [(0u32, 1usize), (1, 1), (3, 3), (8, 8), (100, 8)] {
+            let mut config = app_config(true);
+            config.browser.pool_size = pool_size;
+            let renderer = BrowserRenderer::new(&config);
+            assert_eq!(
+                renderer.semaphore.available_permits(),
+                expected,
+                "pool_size={pool_size}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_render_releases_permit_after_failure() {
+        // pool_size 1: a failed render (unsafe URL rejected before spawn)
+        // must not leak the only permit.
+        let mut config = app_config(true);
+        config.browser.pool_size = 1;
+        config.safety.allow_private_hosts = false;
+        let renderer = BrowserRenderer::new(&config);
+        let result = renderer.render("http://127.0.0.1/").await;
+        assert!(result.is_err());
+        assert_eq!(renderer.semaphore.available_permits(), 1);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::documents::{ReadDocOptions, format_read_doc, read_doc};
 use crate::download::{DownloadOptions, download as download_file};
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
-use crate::fetcher::{FetchedPage, Fetcher};
+use crate::fetcher::{FetchOptions, FetchedPage, Fetcher};
 use crate::formatting::{
     OutputFormat, SearchResultView, estimate_tokens, format_fetched_page, format_search_results,
 };
@@ -180,6 +180,10 @@ pub struct FetchArgs {
     /// Maximum characters to return (optional, overrides config).
     #[serde(default)]
     pub max_chars: Option<usize>,
+    /// Force browser rendering as the primary result when the browser
+    /// backend is enabled and available (default false).
+    #[serde(default)]
+    pub force_browser: bool,
     /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
@@ -193,6 +197,10 @@ pub struct FetchBatchArgs {
     /// Maximum characters per URL (optional, overrides config).
     #[serde(default)]
     pub max_chars: Option<usize>,
+    /// Force browser rendering as the primary result when the browser
+    /// backend is enabled and available (default false).
+    #[serde(default)]
+    pub force_browser: bool,
     /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
@@ -261,6 +269,10 @@ pub struct DownloadArgs {
     /// Maximum bytes to download (optional, defaults to the configured cap).
     #[serde(default)]
     pub max_bytes: Option<u64>,
+    /// Resume an interrupted download from the existing `.part` file via
+    /// HTTP Range when available (default false: always start over).
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Arguments for the `read_doc` tool.
@@ -550,7 +562,7 @@ impl AppServer {
     /// Fetch a single URL and return extracted content as Markdown.
     #[tool(
         name = "fetch",
-        description = "Use when you already have one URL and need its extracted main content. Applies SSRF guard, reader-mode extraction for HTML, and caching. Returns JSON by default; pass format=\"markdown\" for readable text. For several URLs use `fetch_batch`; to search-and-fetch use `research`."
+        description = "Use when you already have one URL and need its extracted main content. Applies SSRF guard, reader-mode extraction for HTML, and caching. Pass force_browser=true to prefer the headless-browser render when the browser backend is enabled and available (falls back to the HTTP result otherwise). Returns JSON by default; pass format=\"markdown\" for readable text. For several URLs use `fetch_batch`; to search-and-fetch use `research`."
     )]
     async fn fetch(&self, params: Parameters<FetchArgs>) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
@@ -559,7 +571,13 @@ impl AppServer {
 
         let page = self
             .fetcher
-            .fetch_with_limit(&url, args.max_chars)
+            .fetch_with_options(
+                &url,
+                &FetchOptions {
+                    max_chars: args.max_chars,
+                    force_browser: args.force_browser,
+                },
+            )
             .await
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
@@ -577,7 +595,7 @@ impl AppServer {
     /// Fetch multiple URLs concurrently and return extracted content as Markdown.
     #[tool(
         name = "fetch_batch",
-        description = "Use when you have several known URLs and need their extracted content in one call (bounded by max_concurrent_fetch, max 50 URLs). Applies SSRF guard, reader-mode extraction for HTML, and caching. Returns a JSON array by default; pass format=\"markdown\" for readable text."
+        description = "Use when you have several known URLs and need their extracted content in one call (bounded by max_concurrent_fetch, max 50 URLs). Applies SSRF guard, reader-mode extraction for HTML, and caching. Pass force_browser=true to prefer the headless-browser render per URL when the browser backend is enabled and available (falls back to the HTTP result otherwise). Returns a JSON array by default; pass format=\"markdown\" for readable text."
     )]
     async fn fetch_batch(
         &self,
@@ -603,10 +621,16 @@ impl AppServer {
             ));
         }
 
-        // Override max_chars if provided
+        // Override max_chars / force_browser if provided
         let results = self
             .fetcher
-            .fetch_batch_with_limit(&urls, args.max_chars)
+            .fetch_batch_with_options(
+                &urls,
+                &FetchOptions {
+                    max_chars: args.max_chars,
+                    force_browser: args.force_browser,
+                },
+            )
             .await;
 
         match format {
@@ -898,7 +922,7 @@ impl AppServer {
     /// Download a file into the server's sandboxed download directory.
     #[tool(
         name = "download",
-        description = "Use when you need to save a file (not HTML) into the server's download folder. Applies the SSRF guard on every redirect hop, enforces the configured size cap (RUSH_SEARCH_MAX_DOWNLOAD_BYTES), never overwrites an existing file (collisions get a numeric suffix), and returns the absolute path, byte count, SHA-256 and content type. Do not use for web page content — use `fetch` instead."
+        description = "Use when you need to save a file (not HTML) into the server's download folder. Applies the SSRF guard on every redirect hop, enforces the configured size cap (RUSH_SEARCH_MAX_DOWNLOAD_BYTES), never overwrites an existing file (collisions get a numeric suffix), and returns the absolute path, byte count, SHA-256 and content type. Pass resume=true to continue an interrupted transfer from the existing `.part` file via HTTP Range. Do not use for web page content — use `fetch` instead."
     )]
     async fn download(
         &self,
@@ -939,6 +963,7 @@ impl AppServer {
 
         let options = DownloadOptions {
             max_bytes: args.max_bytes,
+            resume: args.resume,
         };
         let result = download_file(
             &fetcher,
@@ -956,7 +981,7 @@ impl AppServer {
     /// Read text from a PDF or DOCX document (URL via SSRF guard or local file in sandbox).
     #[tool(
         name = "read_doc",
-        description = "Use when you need to extract text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside RUSH_SEARCH_DOC_SANDBOX_DIR. Returns extracted text with size and truncation info. Not for HTML pages (use `fetch`) or binary download (use `download`)."
+        description = "Use when you need to extract text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside RUSH_SEARCH_DOC_SANDBOX_DIR. Scanned PDFs without a text layer fall back to OCR when the external `pdftoppm` and `tesseract` tools are installed. Returns extracted text with size and truncation info. Not for HTML pages (use `fetch`) or binary download (use `download`)."
     )]
     async fn read_doc(&self, params: Parameters<ReadDocArgs>) -> Result<CallToolResult, ErrorData> {
         let args = params.0;

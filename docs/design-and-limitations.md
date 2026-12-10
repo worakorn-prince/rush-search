@@ -132,16 +132,18 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED` and
   CLI installed and signed in. With the default `off` backend, `ask` is
   unavailable — use `search` or `research` for raw results.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
-  from PDF/DOCX files; scanned PDFs without a text layer (no OCR) are not
-  supported.
-- **FTS5 does not segment Thai text written without spaces**: the FTS5
-  index tokenizes on whitespace, so Thai words written contiguously (no
-  spaces between words) are indexed as one long token. `cache_search`
-  queries for individual Thai words inside such a run may therefore miss
-  matches; queries matching the written run itself still work.
-- **Downloads are single-shot**: `download` only fetches files that pass the
-  SSRF guard, writes them into the configured download directory and never
-  resumes or retries partial transfers (no HTTP range/resume support yet).
+  from PDF/DOCX files; scanned PDFs without a text layer are OCR'd only when
+  the external `pdftoppm` and `tesseract` tools are installed (first pages
+  only), and otherwise return the usual "no extractable text" error.
+- **Thai cache search is word-segmented**: contiguous Thai text is segmented
+  into words at index time (in-module dictionary ported from `thai-fts`) and
+  queries are matched as ordered phrases; if a strict search finds nothing, a
+  tone-insensitive loose form is tried as a fallback.
+- **Downloads stream to a `.part` file and can resume**: `download` fetches
+  files that pass the SSRF guard and streams them to a temporary `.part`
+  file in the configured download directory (aborting past the size cap),
+  then renames it into place. With `resume: true`, an interrupted transfer
+  is continued from the existing `.part` file via HTTP range requests.
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex

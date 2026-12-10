@@ -14,7 +14,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::Serialize;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 use content_decode::decode_content;
@@ -179,11 +179,164 @@ pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, AppError> {
 
     let text = collapse_whitespace(&texts.join(""));
     if text.is_empty() {
+        // PDF สแกนไม่มี text layer: ลอง OCR ด้วยเครื่องมือภายนอกถ้ามีครบ
+        // ไม่มีเครื่องมือหรือพังกลางทาง ต้องคืน error เดิมเป๊ะ (ไม่ panic)
+        if let Some(tools) = find_ocr_tools() {
+            if let Ok(ocr_text) = ocr_pdf_text(bytes, &tools) {
+                let ocr_text = collapse_whitespace(&ocr_text);
+                if !ocr_text.is_empty() {
+                    return Ok(ocr_text);
+                }
+            }
+        }
         return Err(AppError::FetchError(
             "no extractable text in PDF".to_string(),
         ));
     }
     Ok(text)
+}
+
+/// จำนวนหน้าแรกสุดที่ OCR (แปลงเป็นภาพ) สำหรับ PDF ไม่มีข้อความ
+const OCR_MAX_PAGES: usize = 3;
+
+/// ข้อความ error เดิมเมื่อ PDF อ่านข้อความไม่ได้ (รวมกรณี OCR ใช้ไม่ได้/พัง)
+const NO_PDF_TEXT_MESSAGE: &str = "no extractable text in PDF";
+
+/// เครื่องมือภายนอกสำหรับ OCR ที่หาเจอใน PATH
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrTools {
+    pub pdftoppm: PathBuf,
+    pub tesseract: PathBuf,
+}
+
+/// หาไฟล์ชื่อ `name` ใน PATH ที่กำหนด (แยก unit test ได้โดยไม่แตะ env จริง)
+fn find_in_path(name: &str, path_value: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_value) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        for extension in ["exe", "cmd", "bat"] {
+            let with_extension = candidate.with_extension(extension);
+            if with_extension.is_file() {
+                return Some(with_extension);
+            }
+        }
+    }
+    None
+}
+
+/// หา `pdftoppm` + `tesseract` ครบทั้งคู่ใน PATH ที่กำหนด
+fn find_ocr_tools_in_path(path_value: &str) -> Option<OcrTools> {
+    Some(OcrTools {
+        pdftoppm: find_in_path("pdftoppm", path_value)?,
+        tesseract: find_in_path("tesseract", path_value)?,
+    })
+}
+
+/// หาเครื่องมือ OCR ใน PATH ของระบบปัจจุบัน
+fn find_ocr_tools() -> Option<OcrTools> {
+    let path_value = std::env::var("PATH").unwrap_or_default();
+    find_ocr_tools_in_path(&path_value)
+}
+
+/// ประกอบอาร์กิวเมนต์ `pdftoppm`: แปลงไม่เกิน [`OCR_MAX_PAGES`] หน้าแรกเป็น PNG
+fn build_pdftoppm_args(pdf_path: &Path, prefix: &Path) -> Vec<String> {
+    vec![
+        "-png".to_string(),
+        "-f".to_string(),
+        "1".to_string(),
+        "-l".to_string(),
+        OCR_MAX_PAGES.to_string(),
+        pdf_path.to_string_lossy().into_owned(),
+        prefix.to_string_lossy().into_owned(),
+    ]
+}
+
+/// ประกอบอาร์กิวเมนต์ `tesseract`: อ่านภาพแล้วพิมพ์ข้อความออก stdout
+fn build_tesseract_args(image_path: &Path) -> Vec<String> {
+    vec![
+        image_path.to_string_lossy().into_owned(),
+        "stdout".to_string(),
+    ]
+}
+
+/// ตัวนับสำหรับตั้งชื่อโฟลเดอร์ temp ของ OCR ให้ไม่ชนกัน
+static OCR_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// OCR PDF จาก bytes โดยสร้างโฟลเดอร์ temp ชั่วคราวใหม่และลบเสมอเมื่อเสร็จ
+fn ocr_pdf_text(bytes: &[u8], tools: &OcrTools) -> Result<String, AppError> {
+    let counter = OCR_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let work_dir = std::env::temp_dir().join(format!(
+        "rush-search-ocr-{}-{nanos}-{counter}",
+        std::process::id()
+    ));
+    ocr_pdf_text_in_dir(bytes, tools, &work_dir)
+}
+
+/// OCR PDF ในโฟลเดอร์ `work_dir` ที่กำหนด โดยลบโฟลเดอร์ทิ้งเสมอทุก path
+/// (สำเร็จหรือล้มเหลว) และแปลงทุกความล้มเหลวเป็น error เดิมของ PDF ว่างข้อความ
+fn ocr_pdf_text_in_dir(
+    bytes: &[u8],
+    tools: &OcrTools,
+    work_dir: &Path,
+) -> Result<String, AppError> {
+    let no_text = || AppError::FetchError(NO_PDF_TEXT_MESSAGE.to_string());
+    let result: Result<String, AppError> = (|| {
+        std::fs::create_dir_all(work_dir).map_err(|_| no_text())?;
+        let pdf_path = work_dir.join("input.pdf");
+        std::fs::write(&pdf_path, bytes).map_err(|_| no_text())?;
+        let prefix = work_dir.join("page");
+
+        let convert = std::process::Command::new(&tools.pdftoppm)
+            .args(build_pdftoppm_args(&pdf_path, &prefix))
+            .output()
+            .map_err(|_| no_text())?;
+        if !convert.status.success() {
+            return Err(no_text());
+        }
+
+        let mut images: Vec<PathBuf> = Vec::new();
+        let entries = std::fs::read_dir(work_dir).map_err(|_| no_text())?;
+        for entry in entries {
+            let entry = entry.map_err(|_| no_text())?;
+            let path = entry.path();
+            let is_png = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
+            if is_png {
+                images.push(path);
+            }
+        }
+        images.sort();
+        if images.is_empty() {
+            return Err(no_text());
+        }
+
+        let mut texts: Vec<String> = Vec::new();
+        for image in images.iter().take(OCR_MAX_PAGES) {
+            let output = std::process::Command::new(&tools.tesseract)
+                .args(build_tesseract_args(image))
+                .output()
+                .map_err(|_| no_text())?;
+            if !output.status.success() {
+                return Err(no_text());
+            }
+            texts.push(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let text = texts.join("\n");
+        if text.trim().is_empty() {
+            return Err(no_text());
+        }
+        Ok(text)
+    })();
+    let _ = std::fs::remove_dir_all(work_dir);
+    result
 }
 
 /// ดึงข้อความจาก DOCX (`zip` + `word/document.xml` ผ่าน `quick-xml`)
@@ -541,5 +694,74 @@ mod content_decode {
             b'A'..=b'F' => b - b'A' + 10,
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_ocr_tools_in_path_requires_both_tools() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = temp.path();
+        let path_value = dir.to_string_lossy().into_owned();
+
+        // ไม่มีเครื่องมือเลย -> None
+        assert!(find_ocr_tools_in_path(&path_value).is_none());
+        assert!(find_in_path("tesseract", &path_value).is_none());
+
+        // มีตัวเดียว -> ยัง None
+        std::fs::write(dir.join("tesseract"), b"fake").expect("write fake tesseract");
+        assert!(find_ocr_tools_in_path(&path_value).is_none());
+        assert!(find_in_path("tesseract", &path_value).is_some());
+
+        // มีครบทั้งคู่ (ไฟล์เปล่า ไม่ต้องรันจริง) -> Some ชี้ไฟล์ถูกต้อง
+        std::fs::write(dir.join("pdftoppm"), b"fake").expect("write fake pdftoppm");
+        let tools = find_ocr_tools_in_path(&path_value).expect("both tools found");
+        assert_eq!(tools.pdftoppm, dir.join("pdftoppm"));
+        assert_eq!(tools.tesseract, dir.join("tesseract"));
+    }
+
+    #[test]
+    fn test_build_ocr_command_args() {
+        let pdf = Path::new("work/input.pdf");
+        let prefix = Path::new("work/page");
+        let args = build_pdftoppm_args(pdf, prefix);
+        assert!(args.iter().any(|arg| arg == "-png"));
+        assert_eq!(args[args.len() - 4], "-l");
+        assert_eq!(args[args.len() - 3], "3");
+        assert!(args.iter().any(|arg| arg.contains("input.pdf")));
+        assert!(args.iter().any(|arg| arg.ends_with("page")));
+
+        let tesseract_args = build_tesseract_args(Path::new("work/page-1.png"));
+        assert_eq!(tesseract_args.len(), 2);
+        assert!(tesseract_args[0].contains("page-1.png"));
+        assert_eq!(tesseract_args[1], "stdout");
+    }
+
+    #[test]
+    fn test_ocr_pdf_text_in_dir_cleans_up_after_failure() {
+        // ชี้เครื่องมือไปที่ path ที่ไม่มีจริง: spawn ต้องล้มแบบปลอดภัย
+        // และโฟลเดอร์ทำงานต้องถูกลบเสมอแม้ล้มเหลว
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let work_dir = temp.path().join("ocr-work");
+        let tools = OcrTools {
+            pdftoppm: temp.path().join("no-such-pdftoppm"),
+            tesseract: temp.path().join("no-such-tesseract"),
+        };
+        let result = ocr_pdf_text_in_dir(b"%PDF-1.4 fake", &tools, &work_dir);
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert_eq!(message, "no extractable text in PDF");
+            }
+            other => panic!("expected original no-text error, got {other:?}"),
+        }
+        assert!(!work_dir.exists(), "OCR temp dir must always be removed");
+    }
+
+    #[test]
+    fn test_find_ocr_tools_in_empty_path_is_none() {
+        assert!(find_ocr_tools_in_path("").is_none());
     }
 }

@@ -5,7 +5,7 @@ use crate::browser::BrowserRenderer;
 use crate::cache::{Cache, CachedPage};
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::httpfetch::HttpFetcher;
+use crate::httpfetch::{HttpFetcher, decode_body, parse_image_info};
 use crate::reader::extract_main_content;
 use crate::url_safety::is_safe_url;
 use sha2::{Digest, Sha256};
@@ -56,6 +56,15 @@ impl FetchedPage {
     }
 }
 
+/// ตัวเลือกต่อครั้งสำหรับ `fetch` / `fetch_batch`
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FetchOptions {
+    /// จำนวนตัวอักษรสูงสุดที่จะคืน (`None` = ใช้ `config.safety.max_content_chars`)
+    pub max_chars: Option<usize>,
+    /// บังคับใช้ผลเรนเดอร์ของเบราว์เซอร์เป็นหลักแทน heuristic เดิม (ค่าเริ่มต้น false)
+    pub force_browser: bool,
+}
+
 /// High-level fetcher that coordinates HTTP fetching, SSRF checking, reader-mode,
 /// caching, and concurrency control.
 #[derive(Debug, Clone)]
@@ -96,7 +105,7 @@ impl Fetcher {
     /// The extracted content is truncated to `max_chars` characters when given,
     /// otherwise to `config.safety.max_content_chars`.
     pub async fn fetch(&self, url: &str) -> Result<FetchedPage, AppError> {
-        self.fetch_with_limit(url, None).await
+        self.fetch_with_options(url, &FetchOptions::default()).await
     }
 
     /// Fetch a single URL with an explicit content-character limit.
@@ -107,15 +116,39 @@ impl Fetcher {
         url: &str,
         max_chars: Option<usize>,
     ) -> Result<FetchedPage, AppError> {
+        self.fetch_with_options(
+            url,
+            &FetchOptions {
+                max_chars,
+                force_browser: false,
+            },
+        )
+        .await
+    }
+
+    /// Fetch a single URL with per-call options.
+    ///
+    /// เมื่อ `force_browser` เป็นจริงและเบราว์เซอร์พร้อมใช้งาน ผลเรนเดอร์จะถูกใช้
+    /// เป็นหลักแทน heuristic เดิม (HTML สั้นกว่า 200 ตัวอักษร) และแคชถูกข้าม;
+    /// ถ้าเบราว์เซอร์ไม่พร้อมหรือเรนเดอร์พัง จะใช้ผล HTTP เดิมพร้อม `warn`
+    /// (การเรียกนี้ไม่ล้มเพราะเหตุผลดังกล่าว)
+    pub async fn fetch_with_options(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+    ) -> Result<FetchedPage, AppError> {
+        let max_chars = options.max_chars;
         // 1. SSRF guard
         is_safe_url(url, &self.config)?;
 
-        // 2. Check cache
-        if let Some(cached) = self.cache.get_page_async(url).await? {
-            tracing::debug!(url, "cache hit");
-            let mut page = self.cached_page_to_fetched(cached);
-            self.apply_limit(&mut page, max_chars);
-            return Ok(page);
+        // 2. Check cache (force_browser ข้ามแคชเพื่อให้ผลเรนเดอร์เป็นหลักจริง)
+        if !options.force_browser {
+            if let Some(cached) = self.cache.get_page_async(url).await? {
+                tracing::debug!(url, "cache hit");
+                let mut page = self.cached_page_to_fetched(cached);
+                self.apply_limit(&mut page, max_chars);
+                return Ok(page);
+            }
         }
 
         // 3. Acquire semaphore for concurrency control
@@ -125,27 +158,38 @@ impl Fetcher {
             .await
             .map_err(|_| AppError::FetchError("semaphore closed".to_string()))?;
 
-        // 4. Fetch via HTTP
-        let (content, content_type) = self.fetch_raw(url).await?;
+        // 4. Fetch via HTTP (raw bytes so image bodies can be inspected)
+        let (raw_bytes, content_type) = self.fetch_raw(url).await?;
 
         // 5. Process based on content type
-        let (mut final_content, mut title, mut metadata) =
-            self.process_content(url, &content, &content_type).await?;
-
-        // 5b. Browser fallback for HTML that extracted too little content.
         let mime = content_type
             .split(';')
             .next()
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let browser_fallback = (mime == "text/html" || mime == "application/xhtml+xml")
-            && self.config.browser.enabled
-            && self.browser.as_ref().is_some_and(|b| b.is_available())
-            && final_content.chars().count() < 200;
-        if browser_fallback {
-            if let Ok(rendered) = self.browser.as_ref().unwrap().render(url).await {
-                match extract_main_content(&rendered, url) {
+        let is_html = mime == "text/html" || mime == "application/xhtml+xml";
+        let (mut final_content, mut title, mut metadata) = if mime.starts_with("image/") {
+            Self::process_image_content(&raw_bytes, &content_type)
+        } else {
+            let content = decode_body(&raw_bytes, Some(&content_type));
+            self.process_content(url, &content, &content_type).await?
+        };
+
+        // 5b. Browser render: forced per call, or the heuristic fallback for
+        // HTML that extracted too little content. A failed/unavailable
+        // browser never fails the fetch; the HTTP result is kept with a warn.
+        let browser_available = self.browser.as_ref().is_some_and(|b| b.is_available());
+        let use_browser = Self::should_render_browser(
+            options.force_browser,
+            self.config.browser.enabled,
+            browser_available,
+            is_html,
+            final_content.chars().count(),
+        );
+        if use_browser {
+            match self.browser.as_ref().unwrap().render(url).await {
+                Ok(rendered) => match extract_main_content(&rendered, url) {
                     Ok(reader_output) if !reader_output.markdown.is_empty() => {
                         final_content = reader_output.markdown;
                         title = reader_output.title.clone();
@@ -160,10 +204,16 @@ impl Fetcher {
                             "browser render extraction failed, keeping HTTP result"
                         );
                     }
+                },
+                Err(_) => {
+                    tracing::warn!(url, "browser render failed, keeping HTTP result");
                 }
-            } else {
-                tracing::warn!(url, "browser render failed, keeping HTTP result");
             }
+        } else if options.force_browser && is_html {
+            tracing::warn!(
+                url,
+                "force_browser requested but browser is disabled or unavailable, keeping HTTP result"
+            );
         }
 
         // 6. Create fetched page
@@ -177,6 +227,50 @@ impl Fetcher {
         self.apply_limit(&mut page, max_chars);
 
         Ok(page)
+    }
+
+    /// ตัดสินใจว่าจะเรนเดอร์ด้วยเบราว์เซอร์หรือไม่
+    ///
+    /// `force_browser` บังคับเรนเดอร์เสมอเมื่อเบราว์เซอร์พร้อม ส่วนค่าปกติเดิมคือ
+    /// เฉพาะ HTML ที่สกัดได้สั้นกว่า 200 ตัวอักษรเท่านั้น
+    fn should_render_browser(
+        force_browser: bool,
+        enabled: bool,
+        available: bool,
+        is_html: bool,
+        content_chars: usize,
+    ) -> bool {
+        is_html && enabled && available && (force_browser || content_chars < 200)
+    }
+
+    /// สร้างเนื้อหาและ metadata สำหรับไฟล์ภาพจาก header โดยตรง
+    ///
+    /// ไฟล์เสียหรืออ่านขนาดไม่ได้จะไม่ panic: คงฟอร์แมตจาก content-type ไว้และ
+    /// ระบุขนาดเป็นไม่ทราบแทน
+    fn process_image_content(
+        bytes: &[u8],
+        content_type: &str,
+    ) -> (String, Option<String>, HashMap<String, String>) {
+        let info = parse_image_info(bytes, Some(content_type));
+        let format = info
+            .as_ref()
+            .map(|info| info.format.clone())
+            .unwrap_or_else(|| "IMAGE".to_string());
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "extraction_method".to_string(),
+            "image_metadata".to_string(),
+        );
+        metadata.insert("image_format".to_string(), format.clone());
+        let content = match info.as_ref().and_then(|info| info.width.zip(info.height)) {
+            Some((width, height)) => {
+                metadata.insert("image_width".to_string(), width.to_string());
+                metadata.insert("image_height".to_string(), height.to_string());
+                format!("Image: {format}, {width}x{height}, {} bytes", bytes.len())
+            }
+            None => format!("Image: {format}, unknown dimensions, {} bytes", bytes.len()),
+        };
+        (content, None, metadata)
     }
 
     /// Truncate the page content to the effective character limit.
@@ -204,13 +298,30 @@ impl Fetcher {
         urls: &[String],
         max_chars: Option<usize>,
     ) -> Vec<Result<FetchedPage, AppError>> {
+        self.fetch_batch_with_options(
+            urls,
+            &FetchOptions {
+                max_chars,
+                force_browser: false,
+            },
+        )
+        .await
+    }
+
+    /// Fetch multiple URLs concurrently with per-call options.
+    pub async fn fetch_batch_with_options(
+        &self,
+        urls: &[String],
+        options: &FetchOptions,
+    ) -> Vec<Result<FetchedPage, AppError>> {
         let mut handles = Vec::new();
 
         for url in urls {
             let fetcher = self.clone();
             let url = url.clone();
+            let options = *options;
             handles.push(tokio::spawn(async move {
-                fetcher.fetch_with_limit(&url, max_chars).await
+                fetcher.fetch_with_options(&url, &options).await
             }));
         }
 
@@ -225,24 +336,25 @@ impl Fetcher {
         results
     }
 
-    /// Raw HTTP fetch returning content and content-type.
+    /// Raw HTTP fetch returning body bytes and content-type.
     ///
     /// The download is capped at `max_body_bytes` so a hostile server cannot
-    /// stream an unbounded body into memory.
-    async fn fetch_raw(&self, url: &str) -> Result<(String, String), AppError> {
+    /// stream an unbounded body into memory. Bytes (not decoded text) are
+    /// returned so image bodies can be inspected by header before decoding.
+    async fn fetch_raw(&self, url: &str) -> Result<(Vec<u8>, String), AppError> {
         let max_body_bytes = self
             .config
             .safety
             .max_content_chars
             .saturating_mul(8)
             .max(64 * 1024);
-        let (text, content_type) = self
+        let (bytes, content_type) = self
             .http_fetcher
-            .fetch_text_with_type(url, max_body_bytes)
+            .fetch_bytes_with_type(url, max_body_bytes)
             .await?;
         let content_type = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
 
-        Ok((text, content_type))
+        Ok((bytes, content_type))
     }
 
     /// Process content based on content-type.
@@ -323,7 +435,8 @@ mod tests {
         let content_type = content_type.to_string();
 
         std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
                 let mut buf = [0u8; 8192];
                 let _ = stream.read(&mut buf);
                 let http_response = format!(
@@ -338,6 +451,70 @@ mod tests {
         });
 
         format!("http://{addr}/page")
+    }
+
+    fn spawn_test_server_bytes(response: &[u8], content_type: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let response = response.to_vec();
+        let content_type = content_type.to_string();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    content_type,
+                    response.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+
+        format!("http://{addr}/page")
+    }
+
+    fn png_header_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    /// สร้างไฟล์สคริปต์เบราว์เซอร์ปลอมที่พิมพ์ HTML คงที่ออก stdout
+    /// (ใช้ทดสอบเส้นทางเรนเดอร์โดยไม่ต้องมีเบราว์เซอร์จริงหรือเน็ต)
+    fn write_fake_browser_script(dir: &std::path::Path) -> std::path::PathBuf {
+        let html = "<html><head><title>Rendered Title</title></head><body><main><article><h1>Rendered Heading</h1><p>Browser rendered content wins.</p></article></main></body></html>";
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-browser.cmd");
+            // Escape HTML angle brackets so cmd.exe does not treat them as
+            // redirection operators in the echo line.
+            let escaped = html.replace('<', "^<").replace('>', "^>");
+            std::fs::write(&path, format!("@echo off\r\necho {escaped}\r\n"))
+                .expect("write fake browser");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-browser.sh");
+            std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{html}'\n"))
+                .expect("write fake browser");
+            let mut perms = std::fs::metadata(&path)
+                .expect("stat fake browser")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod fake browser");
+            path
+        }
     }
 
     #[tokio::test]
@@ -661,5 +838,156 @@ mod tests {
             page.metadata.get("extraction_method"),
             Some(&"reader_mode".to_string())
         );
+    }
+
+    #[test]
+    fn test_should_render_browser_decision_table() {
+        // force เคยบังคับเรนเดอร์แม้เนื้อหายาว แต่เฉพาะ HTML + เบราว์เซอร์พร้อม
+        assert!(Fetcher::should_render_browser(true, true, true, true, 5000));
+        assert!(Fetcher::should_render_browser(true, true, true, true, 0));
+        assert!(!Fetcher::should_render_browser(
+            true, false, true, true, 5000
+        ));
+        assert!(!Fetcher::should_render_browser(
+            true, true, false, true, 5000
+        ));
+        assert!(!Fetcher::should_render_browser(
+            true, true, true, false, 5000
+        ));
+        // ค่าปกติเดิม: heuristic เฉพาะ HTML สั้นกว่า 200 ตัวอักษร
+        assert!(Fetcher::should_render_browser(false, true, true, true, 199));
+        assert!(!Fetcher::should_render_browser(
+            false, true, true, true, 200
+        ));
+        assert!(!Fetcher::should_render_browser(
+            false, true, true, false, 10
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_force_browser_unavailable_keeps_http_result() {
+        // เบราว์เซอร์ปิดอยู่ (ค่าเริ่มต้น) + force_browser=true ต้องไม่ทำให้ fetch ล้ม
+        let config = test_config();
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+        assert!(fetcher.browser.is_none());
+
+        let html =
+            "<html><body><main><h1>Http Heading</h1><p>Http body text.</p></main></body></html>";
+        let url = spawn_test_server(html, "text/html");
+        let page = fetcher
+            .fetch_with_options(
+                &url,
+                &FetchOptions {
+                    max_chars: None,
+                    force_browser: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.content.contains("Http Heading"));
+        assert_eq!(
+            page.metadata.get("extraction_method"),
+            Some(&"reader_mode".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_force_browser_uses_rendered_result() {
+        let mut config = test_config();
+        config.browser.enabled = true;
+        config.browser.pool_size = 2;
+        let temp_dir = TempDir::new().unwrap();
+        config.browser.chromium_path = Some(write_fake_browser_script(temp_dir.path()));
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().join("cache");
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+        assert!(fetcher.browser.as_ref().unwrap().is_available());
+
+        // เนื้อหา HTTP ยาวเกิน 200 ตัวอักษร heuristic ปกติจึงไม่เรนเดอร์
+        let long_text = "http ".repeat(100);
+        let html = format!(
+            "<html><body><main><article><h1>Http Heading</h1><p>{long_text}</p></article></main></body></html>"
+        );
+        let url = spawn_test_server(&html, "text/html");
+
+        let plain = fetcher
+            .fetch_with_options(
+                &url,
+                &FetchOptions {
+                    max_chars: None,
+                    force_browser: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(plain.content.contains("Http Heading"));
+        assert_eq!(
+            plain.metadata.get("extraction_method"),
+            Some(&"reader_mode".to_string())
+        );
+
+        let forced = fetcher
+            .fetch_with_options(
+                &url,
+                &FetchOptions {
+                    max_chars: None,
+                    force_browser: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            forced.content.contains("Rendered Heading"),
+            "got: {}",
+            forced.content
+        );
+        assert!(forced.content.contains("Browser rendered content wins."));
+        assert_eq!(forced.title.as_deref(), Some("Rendered Title"));
+        assert_eq!(
+            forced.metadata.get("extraction_method"),
+            Some(&"browser".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetcher_image_png_reports_dimensions() {
+        let config = test_config();
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+
+        let bytes = png_header_bytes(800, 600);
+        let url = spawn_test_server_bytes(&bytes, "image/png");
+        let page = fetcher.fetch(&url).await.unwrap();
+        assert_eq!(
+            page.content,
+            format!("Image: PNG, 800x600, {} bytes", bytes.len())
+        );
+        assert_eq!(page.metadata.get("image_format"), Some(&"PNG".to_string()));
+        assert_eq!(page.metadata.get("image_width"), Some(&"800".to_string()));
+        assert_eq!(page.metadata.get("image_height"), Some(&"600".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_fetcher_corrupt_image_does_not_panic() {
+        let config = test_config();
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+
+        let url = spawn_test_server_bytes(b"\x89PNG garbage", "image/png");
+        let page = fetcher.fetch(&url).await.unwrap();
+        assert!(page.content.starts_with("Image: PNG, unknown dimensions, "));
+        assert_eq!(page.metadata.get("image_format"), Some(&"PNG".to_string()));
+        assert!(!page.metadata.contains_key("image_width"));
     }
 }
