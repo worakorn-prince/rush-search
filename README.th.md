@@ -524,7 +524,7 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. |
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.1` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |

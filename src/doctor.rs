@@ -172,7 +172,7 @@ pub fn run_doctor_from(config_result: Result<AppConfig, AppError>) -> DoctorRepo
     let (keystore_check, keystore) = check_keystore_loaded(&config);
     checks.push(keystore_check);
 
-    checks.push(check_engines(&EngineRegistry::default_pool()));
+    checks.push(check_engines(&EngineRegistry::pool_with_config(&config)));
     checks.push(check_browser(&config));
     checks.push(check_admin(&config));
 

@@ -43,7 +43,7 @@ In pipeline terms:
   fetcher/session, the browser renderer (which keeps the full config for
   its SSRF guard), the cache, and `paper_graph`'s base URLs. No component
   rebuilds settings from defaults in production; `default_pool()` remains
-  only for tests and the `doctor` name check. Restarting the server is
+  only for tests. Restarting the server is
   required to apply changed values.
 
 ## Search pipeline

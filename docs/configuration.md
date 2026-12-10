@@ -51,7 +51,7 @@ two differ.
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout for every search engine and every other HTTP request the server makes. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent sent by every search engine and every other HTTP request the server makes. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.1` | User-Agent sent by every search engine and every other HTTP request the server makes. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |

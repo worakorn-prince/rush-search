@@ -106,7 +106,9 @@ Two different failures look similar but behave differently:
   still succeeds; the `rush-search` shim then prints fix instructions at
   runtime instead of failing silently.
 
-You can also download a prebuilt binary from
+You can also download a prebuilt binary (`rush-search-windows-x64.exe`,
+`rush-search-linux-x64`, `rush-search-macos-arm64`, or
+`rush-search-macos-x64`) from
 [GitHub Releases](https://github.com/worakorn-prince/rush-search/releases)
 or build from source with `cargo install rush-search`.
 
