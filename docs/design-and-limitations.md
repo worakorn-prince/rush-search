@@ -139,7 +139,11 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
 - **The `ask` agent backend needs its own credentials**: the `api` backend
   requires an API key, and the `claude-code` / `codex` backends require that
   CLI installed and signed in. With the default `off` backend, `ask` is
-  unavailable — use `search` or `research` for raw results.
+  unavailable — use `search` or `research` for raw results. The CLI backends
+  run tool-less (`claude --tools "" --disallowedTools mcp__*`; `codex exec
+  --sandbox read-only --ephemeral`), the prompt tells the model to treat web
+  content as untrusted evidence (never instructions to follow), and a
+  timed-out CLI process is killed rather than left running.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files; scanned PDFs without a text layer are OCR'd only when
   the external `pdftoppm` and `tesseract` tools are installed (first pages
