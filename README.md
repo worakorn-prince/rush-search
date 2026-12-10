@@ -156,7 +156,7 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 
 > [!IMPORTANT]
 > - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources; pass `force_browser: true` on a fetch call to render that page in the browser instead of the HTTP heuristic.
-> - **Admin page has no authentication** — it is loopback-only and disabled by default; do not expose it beyond loopback.
+> - **Admin page has no authentication by default** — it is loopback-only and disabled by default; do not expose it beyond loopback. Optionally set `RUSH_SEARCH_ADMIN_TOKEN`: every admin route except `GET /healthz` then requires an `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header.
 > - **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
 > - **PDF/DOCX extraction is basic** — the embedded text layer is read first; scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed.
 > - **Thai cache search is word-segmented** — contiguous Thai text is segmented at index time and queries are matched as ordered phrases, with a tone-insensitive fallback when a query's tone marks are wrong.

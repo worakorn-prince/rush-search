@@ -2,13 +2,18 @@
 //!
 //! Disabled by default (`RUSH_SEARCH_ADMIN_ENABLED=false`). When enabled it
 //! binds to `RUSH_SEARCH_ADMIN_BIND` (default `127.0.0.1:7878`) and serves a
-//! tiny HTML dashboard plus JSON status/config endpoints. No authentication,
-//! no CORS, no external JS, loopback addresses only.
+//! tiny HTML dashboard plus JSON status/config endpoints. Loopback addresses
+//! only, no CORS, no external JS. When `RUSH_SEARCH_ADMIN_TOKEN` is set,
+//! every route except `GET /healthz` requires that token via the
+//! `Authorization: Bearer` or `X-Admin-Token` header; without a configured
+//! token the original loopback-only, no-authentication behaviour is kept.
 
+use crate::aggregator::{EngineStat, EngineStats};
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::error::AppError;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +28,7 @@ pub struct AdminState {
     pub config: AppConfig,
     pub cache: Arc<Cache>,
     pub started_at: Instant,
+    pub engine_stats: Arc<EngineStats>,
 }
 
 /// Parsed HTTP response.
@@ -45,6 +51,99 @@ pub fn parse_admin_bind(raw: &str) -> Result<std::net::SocketAddr, AppError> {
             "admin bind must be a loopback address".to_string(),
         ))
     }
+}
+
+/// Effective admin token, if one is configured. Blank values count as unset
+/// (mirroring the env parsing in `config`).
+fn required_admin_token(config: &AppConfig) -> Option<&str> {
+    config
+        .admin
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Compare two byte strings without exiting early on the first differing
+/// byte: differences are accumulated over the longer input (zero-padded)
+/// plus the length difference, so the work does not depend on where (or
+/// whether) the inputs differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+/// True when any `Authorization: Bearer <token>` or `X-Admin-Token: <token>`
+/// header matches `expected`. Header names and the Bearer scheme are
+/// case-insensitive; comparisons are constant-time.
+fn is_authorized(headers: &[(String, String)], expected: &str) -> bool {
+    let mut authorized = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            let trimmed = value.trim();
+            let bytes = trimmed.as_bytes();
+            if bytes.len() > 6
+                && trimmed[..6].eq_ignore_ascii_case("bearer")
+                && (bytes[6] == b' ' || bytes[6] == b'\t')
+            {
+                let candidate = trimmed[7..].trim();
+                if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+                    authorized = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-admin-token") {
+            let candidate = value.trim();
+            if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+                authorized = true;
+            }
+        }
+    }
+    authorized
+}
+
+/// Per-engine stats for display: the configured default engines first (with
+/// zero counters when nothing was recorded yet), then any other recorded
+/// engines in name order.
+fn merged_engine_stats(state: &AdminState) -> Vec<EngineStat> {
+    let snapshot = state.engine_stats.snapshot();
+    let mut merged: Vec<EngineStat> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for name in &state.config.engines.default_engines {
+        if seen.insert(name.clone()) {
+            let stat = snapshot
+                .iter()
+                .find(|stat| &stat.name == name)
+                .cloned()
+                .unwrap_or_else(|| EngineStat {
+                    name: name.clone(),
+                    successes: 0,
+                    failures: 0,
+                    last_error: None,
+                });
+            merged.push(stat);
+        }
+    }
+    for stat in snapshot {
+        if seen.insert(stat.name.clone()) {
+            merged.push(stat);
+        }
+    }
+    merged
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Return only safe, non-secret fields of the configuration as JSON.
@@ -149,18 +248,36 @@ pub fn render_dashboard(state: &AdminState) -> String {
     let stats = state.cache.stats();
     let uptime = state.started_at.elapsed().as_secs();
 
-    let engine_names: Vec<String> = state.config.engines.default_engines.to_vec();
+    let engine_stats = merged_engine_stats(state);
 
     let (page_count, search_count, total_size) = match stats {
         Ok(s) => (s.page_count, s.search_count, s.total_size_bytes),
         Err(_) => (0, 0, 0),
     };
 
-    let engines_html: String = engine_names
+    let engines_html: String = engine_stats
         .iter()
-        .map(|e| format!("<li>{e}</li>"))
+        .map(|stat| {
+            let last_error = match &stat.last_error {
+                Some(message) => format!(" · last_error: {}", escape_html(message)),
+                None => String::new(),
+            };
+            format!(
+                "<li>{} — successes: {}, failures: {}{}</li>",
+                escape_html(&stat.name),
+                stat.successes,
+                stat.failures,
+                last_error
+            )
+        })
         .collect::<Vec<_>>()
         .join("");
+
+    let auth_note = if required_admin_token(&state.config).is_some() {
+        "เฉพาะ loopback เท่านั้น · ต้องส่ง header ยืนยันตัวตน (ยกเว้น /healthz)"
+    } else {
+        "เฉพาะ loopback เท่านั้น ไม่มีการตรวจสอบสิทธิ์"
+    };
 
     let body = format!(
         r#"<!DOCTYPE html>
@@ -197,7 +314,7 @@ a:hover{{text-decoration:underline;}}
 <li><a href="/api/config">/api/config</a> — การตั้งค่า (ซ่อนข้อมูลลับแล้ว)</li>
 <li><a href="/healthz">/healthz</a> — health check</li>
 </ul>
-<p class="muted">เฉพาะ loopback เท่านั้น ไม่มีการตรวจสอบสิทธิ์</p>
+<p class="muted">{auth_note}</p>
 </body>
 </html>"#,
         version = crate::VERSION,
@@ -206,6 +323,7 @@ a:hover{{text-decoration:underline;}}
         searches = search_count,
         size = total_size,
         engines = engines_html,
+        auth_note = auth_note,
     );
 
     body
@@ -230,7 +348,38 @@ fn http_response(resp: &HttpResponse) -> String {
 }
 
 /// Route an HTTP request to a response.
+///
+/// Kept for backwards compatibility: it forwards with no headers, so when
+/// an admin token is configured this entry point is always unauthenticated
+/// (except `GET /healthz`). Use [`handle_request_with_headers`] for real
+/// requests.
 pub fn handle_request(method: &str, path: &str, state: &AdminState) -> HttpResponse {
+    handle_request_with_headers(method, path, state, &[])
+}
+
+/// Route an HTTP request with its headers to a response.
+///
+/// When an admin token is configured, every route except `GET /healthz`
+/// requires a matching `Authorization: Bearer` or `X-Admin-Token` header
+/// and otherwise returns `401 {"error":"unauthorized"}` — including the
+/// dashboard at `/`. Without a configured token the original routing is
+/// unchanged.
+pub fn handle_request_with_headers(
+    method: &str,
+    path: &str,
+    state: &AdminState,
+    headers: &[(String, String)],
+) -> HttpResponse {
+    if let Some(expected) = required_admin_token(&state.config) {
+        let exempt_healthz = method == "GET" && path == "/healthz";
+        if !exempt_healthz && !is_authorized(headers, expected) {
+            return HttpResponse {
+                status: 401,
+                content_type: "application/json",
+                body: "{\"error\":\"unauthorized\"}".to_string(),
+            };
+        }
+    }
     let not_found = || HttpResponse {
         status: 404,
         content_type: "text/plain; charset=utf-8",
@@ -259,12 +408,16 @@ pub fn handle_request(method: &str, path: &str, state: &AdminState) -> HttpRespo
                 Ok(s) => (s.page_count, s.search_count, s.total_size_bytes),
                 Err(_) => (0, 0, 0),
             };
-            let engines: Vec<Value> = state
-                .config
-                .engines
-                .default_engines
+            let engines: Vec<Value> = merged_engine_stats(state)
                 .iter()
-                .map(|e| Value::String(e.clone()))
+                .map(|stat| {
+                    serde_json::json!({
+                        "name": stat.name,
+                        "successes": stat.successes,
+                        "failures": stat.failures,
+                        "last_error": stat.last_error,
+                    })
+                })
                 .collect();
             let body = serde_json::to_string(&serde_json::json!({
                 "version": crate::VERSION,
@@ -302,10 +455,26 @@ pub fn handle_request(method: &str, path: &str, state: &AdminState) -> HttpRespo
 }
 
 /// Accept loop: bind, accept connections, read request, respond, close.
+///
+/// Backwards-compatible entry point: starts the admin page with a fresh,
+/// empty [`EngineStats`]. Prefer [`start_admin_with_engine_stats`] when the
+/// caller owns the shared per-engine statistics (e.g. `AppServer`) so that
+/// `/api/status` reports live counters.
 pub async fn start_admin(
     config: AppConfig,
     cache: Arc<Cache>,
     bind: std::net::SocketAddr,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), AppError> {
+    start_admin_with_engine_stats(config, cache, bind, Arc::new(EngineStats::new())).await
+}
+
+/// Accept loop like [`start_admin`], but reports the shared `engine_stats`
+/// on `/api/status` and the dashboard.
+pub async fn start_admin_with_engine_stats(
+    config: AppConfig,
+    cache: Arc<Cache>,
+    bind: std::net::SocketAddr,
+    engine_stats: Arc<EngineStats>,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), AppError> {
     let listener = TcpListener::bind(bind)
         .await
@@ -327,10 +496,13 @@ pub async fn start_admin(
 
             let config = config.clone();
             let cache = Arc::clone(&cache);
+            let engine_stats = Arc::clone(&engine_stats);
             let started_at = started_at;
 
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(stream, &config, cache, started_at).await {
+                if let Err(e) =
+                    handle_connection(stream, &config, cache, engine_stats, started_at).await
+                {
                     tracing::warn!(error = %e, "admin connection error");
                 }
             });
@@ -344,6 +516,7 @@ async fn handle_connection(
     mut stream: tokio::net::TcpStream,
     config: &AppConfig,
     cache: Arc<Cache>,
+    engine_stats: Arc<EngineStats>,
     started_at: Instant,
 ) -> Result<(), AppError> {
     let mut buf = Vec::with_capacity(MAX_REQUEST_BYTES);
@@ -426,13 +599,26 @@ async fn handle_connection(
     let method = parts[0];
     let path = parts[1];
 
+    // Remaining lines up to the blank line are `Name: value` headers. Header
+    // values are never logged (they may carry the admin token).
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+
     let state = AdminState {
         config: config.clone(),
         cache,
         started_at,
+        engine_stats,
     };
 
-    let resp = handle_request(method, path, &state);
+    let resp = handle_request_with_headers(method, path, &state, &headers);
     let bytes = http_response(&resp);
     let _ = stream.write_all(bytes.as_bytes()).await;
     let _ = stream.shutdown().await;
@@ -444,17 +630,43 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
 
+    const TEST_TOKEN: &str = "test-admin-token-037";
+
     fn test_state() -> AdminState {
+        test_state_with_token(None)
+    }
+
+    fn test_state_with_token(token: Option<&str>) -> AdminState {
         let config = AppConfig::default();
         let temp = tempfile::TempDir::new().unwrap();
         let mut cfg = config;
         cfg.cache.cache_dir = temp.path().to_path_buf();
+        cfg.admin.token = token.map(str::to_string);
         let cache = Arc::new(Cache::new(&cfg).unwrap());
         AdminState {
             config: cfg,
             cache,
             started_at: Instant::now(),
+            engine_stats: Arc::new(EngineStats::new()),
         }
+    }
+
+    fn bearer_headers(token: &str) -> Vec<(String, String)> {
+        vec![("Authorization".to_string(), format!("Bearer {token}"))]
+    }
+
+    fn x_admin_headers(token: &str) -> Vec<(String, String)> {
+        vec![("X-Admin-Token".to_string(), token.to_string())]
+    }
+
+    async fn tcp_request(addr: std::net::SocketAddr, request: &str) -> String {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut rd, mut wr) = stream.into_split();
+        wr.write_all(request.as_bytes()).await.unwrap();
+        wr.shutdown().await.unwrap();
+        let mut resp = String::new();
+        rd.read_to_string(&mut resp).await.unwrap();
+        resp
     }
 
     #[test]
@@ -638,5 +850,265 @@ mod tests {
         assert!(parse_admin_bind("0.0.0.0:8080").is_err());
         // 192.168.x is private but not loopback
         assert!(parse_admin_bind("192.168.1.10:80").is_err());
+    }
+
+    #[test]
+    fn test_admin_token_missing_or_wrong_returns_401_json() {
+        let state = test_state_with_token(Some(TEST_TOKEN));
+
+        for path in ["/", "/api/status", "/api/config"] {
+            let resp = handle_request_with_headers("GET", path, &state, &[]);
+            assert_eq!(resp.status, 401, "path {path} without header");
+            assert_eq!(resp.content_type, "application/json");
+            assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+        }
+
+        let wrong_bearer = bearer_headers("wrong-token");
+        let resp = handle_request_with_headers("GET", "/api/status", &state, &wrong_bearer);
+        assert_eq!(resp.status, 401);
+        assert_eq!(resp.body, "{\"error\":\"unauthorized\"}");
+
+        let wrong_x = x_admin_headers("wrong-token");
+        let resp = handle_request_with_headers("GET", "/", &state, &wrong_x);
+        assert_eq!(resp.status, 401);
+
+        // The header-less wrapper is likewise unauthenticated when a token
+        // is configured (healthz aside, covered separately).
+        let resp = handle_request("GET", "/api/status", &state);
+        assert_eq!(resp.status, 401);
+    }
+
+    #[test]
+    fn test_admin_token_bearer_and_x_admin_token_accepted() {
+        let state = test_state_with_token(Some(TEST_TOKEN));
+
+        let resp =
+            handle_request_with_headers("GET", "/api/status", &state, &bearer_headers(TEST_TOKEN));
+        assert_eq!(resp.status, 200);
+
+        let resp =
+            handle_request_with_headers("GET", "/api/config", &state, &x_admin_headers(TEST_TOKEN));
+        assert_eq!(resp.status, 200);
+
+        let resp = handle_request_with_headers("GET", "/", &state, &bearer_headers(TEST_TOKEN));
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.contains("<html"));
+
+        // Header names and the Bearer scheme are case-insensitive.
+        let mixed = vec![("aUtHoRiZaTiOn".to_string(), format!("bearer {TEST_TOKEN}"))];
+        let resp = handle_request_with_headers("GET", "/api/status", &state, &mixed);
+        assert_eq!(resp.status, 200);
+
+        let mixed_x = vec![("x-admin-token".to_string(), TEST_TOKEN.to_string())];
+        let resp = handle_request_with_headers("GET", "/api/status", &state, &mixed_x);
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn test_admin_token_healthz_always_open() {
+        let state = test_state_with_token(Some(TEST_TOKEN));
+
+        let resp = handle_request_with_headers("GET", "/healthz", &state, &[]);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "ok");
+
+        let resp =
+            handle_request_with_headers("GET", "/healthz", &state, &bearer_headers("wrong-token"));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "ok");
+    }
+
+    #[test]
+    fn test_admin_token_not_leaked_in_config_dashboard_status() {
+        let state = test_state_with_token(Some(TEST_TOKEN));
+        let auth = bearer_headers(TEST_TOKEN);
+
+        for path in ["/", "/api/status", "/api/config"] {
+            let resp = handle_request_with_headers("GET", path, &state, &auth);
+            assert_eq!(resp.status, 200, "path {path}");
+            assert!(
+                !resp.body.contains(TEST_TOKEN),
+                "admin token leaked in body for {path}"
+            );
+        }
+
+        let config_text = handle_request_with_headers("GET", "/api/config", &state, &auth).body;
+        assert!(!config_text.to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn test_redact_config_hides_admin_token_value() {
+        let mut config = AppConfig::default();
+        config.admin.token = Some(TEST_TOKEN.to_string());
+        let text = serde_json::to_string(&redact_config(&config)).unwrap();
+        assert!(!text.contains(TEST_TOKEN));
+        assert!(!text.to_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn test_constant_time_eq_behaviour() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn test_engine_status_objects_and_dashboard_show_counters() {
+        let state = test_state();
+        state.engine_stats.record_success("duckduckgo");
+        state.engine_stats.record_success("duckduckgo");
+        state.engine_stats.record_failure("bing", "boom");
+        state.engine_stats.record_success("extra_engine");
+
+        let resp = handle_request("GET", "/api/status", &state);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_str(&resp.body).unwrap();
+        let engines = v
+            .get("engines")
+            .and_then(Value::as_array)
+            .expect("engines array");
+        let by_name = |name: &str| {
+            engines
+                .iter()
+                .find(|e| e.get("name").and_then(Value::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("engine {name} missing in {engines:?}"))
+                .clone()
+        };
+
+        let ddg = by_name("duckduckgo");
+        assert_eq!(ddg.get("successes").and_then(Value::as_u64), Some(2));
+        assert_eq!(ddg.get("failures").and_then(Value::as_u64), Some(0));
+        assert!(ddg.get("last_error").is_some_and(Value::is_null));
+
+        let bing = by_name("bing");
+        assert_eq!(bing.get("successes").and_then(Value::as_u64), Some(0));
+        assert_eq!(bing.get("failures").and_then(Value::as_u64), Some(1));
+        assert_eq!(bing.get("last_error").and_then(Value::as_str), Some("boom"));
+
+        let mojeek = by_name("mojeek");
+        assert_eq!(mojeek.get("successes").and_then(Value::as_u64), Some(0));
+        assert_eq!(mojeek.get("failures").and_then(Value::as_u64), Some(0));
+        assert!(mojeek.get("last_error").is_some_and(Value::is_null));
+
+        let extra = by_name("extra_engine");
+        assert_eq!(extra.get("successes").and_then(Value::as_u64), Some(1));
+
+        // Default engines come first and in config order.
+        assert_eq!(
+            engines
+                .first()
+                .and_then(|e| e.get("name"))
+                .and_then(Value::as_str),
+            Some("duckduckgo")
+        );
+
+        let html = render_dashboard(&state);
+        assert!(
+            html.contains("duckduckgo — successes: 2, failures: 0"),
+            "html: {html}"
+        );
+        assert!(
+            html.contains("bing — successes: 0, failures: 1"),
+            "html: {html}"
+        );
+        assert!(html.contains("boom"), "html: {html}");
+    }
+
+    #[tokio::test]
+    async fn test_admin_token_over_tcp() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.cache.cache_dir = temp.path().to_path_buf();
+        cfg.admin.token = Some(TEST_TOKEN.to_string());
+        let cache = Arc::new(Cache::new(&cfg).unwrap());
+        let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (addr, _handle) = start_admin(cfg, cache, bind).await.unwrap();
+
+        let no_header = tcp_request(
+            addr,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(no_header.contains("HTTP/1.1 401"), "resp: {no_header}");
+        assert!(no_header.contains("{\"error\":\"unauthorized\"}"));
+
+        let wrong = tcp_request(
+            addr,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(wrong.contains("HTTP/1.1 401"), "resp: {wrong}");
+        assert!(!wrong.contains(TEST_TOKEN));
+
+        let bearer = tcp_request(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nauthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(bearer.contains("HTTP/1.1 200"), "resp: {bearer}");
+        assert!(!bearer.contains(TEST_TOKEN));
+
+        let x_admin = tcp_request(
+            addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nx-admin-token: {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(x_admin.contains("HTTP/1.1 200"), "resp: {x_admin}");
+        assert!(x_admin.contains("<html"));
+        assert!(!x_admin.contains(TEST_TOKEN));
+
+        let healthz = tcp_request(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(healthz.contains("HTTP/1.1 200"), "resp: {healthz}");
+        assert!(healthz.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn test_engine_stats_over_tcp_with_start_admin_with_engine_stats() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.cache.cache_dir = temp.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cfg).unwrap());
+        let stats = Arc::new(EngineStats::new());
+        stats.record_success("duckduckgo");
+        stats.record_failure("bing", "boom");
+        let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (addr, _handle) = start_admin_with_engine_stats(cfg, cache, bind, Arc::clone(&stats))
+            .await
+            .unwrap();
+
+        let resp = tcp_request(
+            addr,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.contains("HTTP/1.1 200"), "resp: {resp}");
+        let body_start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+        let v: Value = serde_json::from_str(&resp[body_start..]).unwrap();
+        let engines = v
+            .get("engines")
+            .and_then(Value::as_array)
+            .expect("engines array");
+        let ddg = engines
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some("duckduckgo"))
+            .expect("duckduckgo entry");
+        assert_eq!(ddg.get("successes").and_then(Value::as_u64), Some(1));
+        let bing = engines
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some("bing"))
+            .expect("bing entry");
+        assert_eq!(bing.get("failures").and_then(Value::as_u64), Some(1));
+        assert_eq!(bing.get("last_error").and_then(Value::as_str), Some("boom"));
     }
 }

@@ -68,8 +68,9 @@ two differ.
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | LLM request timeout in seconds when `agent_backend=api`. |
-| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication; accepts loopback addresses only. |
+| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. Accepts loopback addresses only; no authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set. |
 | `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
+| `RUSH_SEARCH_ADMIN_TOKEN` | *(unset)* | Optional admin token. Empty/whitespace means unset (loopback-only, no authentication — the default). When set, every admin route except `GET /healthz` requires a matching `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header and otherwise returns `401 {"error":"unauthorized"}`. The value is never logged or shown in `/api/config` or the dashboard. Not currently in the `.env.example` template. |
 
 ## Configuration notes
 
@@ -86,8 +87,11 @@ two differ.
   the ranked order. The `api` backend needs an API key
   (`RUSH_SEARCH_AGENT_API_KEY` or the keystore `agent_api_key` entry); the
   `claude-code` / `codex` backends need that CLI on `PATH`.
-- **Admin page**: disabled by default, loopback-only and unauthenticated —
-  see [Admin page](design-and-limitations.md#admin-page).
+- **Admin page**: disabled by default and loopback-only. Authentication is
+  off by default; set `RUSH_SEARCH_ADMIN_TOKEN` to require the token header
+  described above on every route except `GET /healthz`. `/api/status`
+  reports per-engine `successes`/`failures`/`last_error` counters — see
+  [Admin page](design-and-limitations.md#admin-page).
 - **Paper graph**: `paper_graph` looks up citations on OpenAlex first
   (base URL `RUSH_SEARCH_OPENALEX_BASE_URL`, default
   `https://api.openalex.org`). When OpenAlex cannot resolve the root work,

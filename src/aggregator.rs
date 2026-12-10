@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::health::CircuitBreaker;
 use crate::ratelimit::TokenBucket;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Freshness hint for search results.
@@ -66,6 +66,91 @@ impl Default for AggregatorOptions {
     }
 }
 
+/// Maximum length, in characters, of the most recent engine error kept in
+/// [`EngineStats`].
+const MAX_LAST_ERROR_CHARS: usize = 200;
+
+/// Snapshot of the per-engine counters reported by the admin page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineStat {
+    pub name: String,
+    pub successes: u64,
+    pub failures: u64,
+    pub last_error: Option<String>,
+}
+
+/// Per-engine counters without the name (the name is the map key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EngineStatEntry {
+    successes: u64,
+    failures: u64,
+    last_error: Option<String>,
+}
+
+/// Thread-safe per-engine success/failure counters shared between the
+/// [`Aggregator`], the MCP server (`AppServer`) and the admin page.
+#[derive(Debug, Default)]
+pub struct EngineStats {
+    inner: Mutex<HashMap<String, EngineStatEntry>>,
+}
+
+impl EngineStats {
+    /// Create an empty statistics store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, EngineStatEntry>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record one successful engine response (even an empty result set is a
+    /// success).
+    pub fn record_success(&self, name: &str) {
+        let mut inner = self.lock();
+        inner.entry(name.to_string()).or_default().successes += 1;
+    }
+
+    /// Record one failed engine response, keeping only the first
+    /// [`MAX_LAST_ERROR_CHARS`] characters of the error message.
+    pub fn record_failure(&self, name: &str, error: &str) {
+        let short: String = error.chars().take(MAX_LAST_ERROR_CHARS).collect();
+        let mut inner = self.lock();
+        let entry = inner.entry(name.to_string()).or_default();
+        entry.failures += 1;
+        entry.last_error = Some(short);
+    }
+
+    /// Snapshot for one engine, or `None` when it was never recorded.
+    pub fn get(&self, name: &str) -> Option<EngineStat> {
+        let inner = self.lock();
+        inner.get(name).map(|entry| EngineStat {
+            name: name.to_string(),
+            successes: entry.successes,
+            failures: entry.failures,
+            last_error: entry.last_error.clone(),
+        })
+    }
+
+    /// Snapshot of every recorded engine, sorted by name for stable output.
+    pub fn snapshot(&self) -> Vec<EngineStat> {
+        let inner = self.lock();
+        let mut stats: Vec<EngineStat> = inner
+            .iter()
+            .map(|(name, entry)| EngineStat {
+                name: name.clone(),
+                successes: entry.successes,
+                failures: entry.failures,
+                last_error: entry.last_error.clone(),
+            })
+            .collect();
+        stats.sort_by(|a, b| a.name.cmp(&b.name));
+        stats
+    }
+}
+
 /// Main aggregator: coordinates engines, applies RRF fusion, dedup, filters.
 #[derive(Debug)]
 pub struct Aggregator {
@@ -73,6 +158,7 @@ pub struct Aggregator {
     circuit_breakers: HashMap<String, CircuitBreaker>,
     rate_limiter: Arc<TokenBucket>,
     options: AggregatorOptions,
+    engine_stats: Arc<EngineStats>,
 }
 
 impl Aggregator {
@@ -97,7 +183,26 @@ impl Aggregator {
             circuit_breakers,
             rate_limiter,
             options,
+            engine_stats: Arc::new(EngineStats::new()),
         }
+    }
+
+    /// Create a new aggregator recording per-engine outcomes into the shared
+    /// `engine_stats` (used by the server and the admin page).
+    pub fn new_with_engine_stats(
+        registry: Arc<EngineRegistry>,
+        rate_limiter: Arc<TokenBucket>,
+        options: AggregatorOptions,
+        engine_stats: Arc<EngineStats>,
+    ) -> Self {
+        let mut aggregator = Self::new(registry, rate_limiter, options);
+        aggregator.engine_stats = engine_stats;
+        aggregator
+    }
+
+    /// Shared per-engine statistics recorded by this aggregator.
+    pub fn engine_stats(&self) -> Arc<EngineStats> {
+        Arc::clone(&self.engine_stats)
     }
 
     /// Create aggregator with custom circuit breaker cooldown.
@@ -118,6 +223,7 @@ impl Aggregator {
             circuit_breakers,
             rate_limiter,
             options,
+            engine_stats: Arc::new(EngineStats::new()),
         }
     }
 
@@ -221,6 +327,7 @@ impl Aggregator {
 
             match result {
                 Ok(results) => {
+                    self.engine_stats.record_success(&name);
                     if let Some(cb) = cb {
                         cb.record_success().await;
                     }
@@ -228,7 +335,8 @@ impl Aggregator {
                         ok_results.push((name, results));
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    self.engine_stats.record_failure(&name, &error.to_string());
                     if let Some(cb) = cb {
                         cb.record_failure().await;
                     }
@@ -926,5 +1034,101 @@ mod tests {
     fn test_detect_decoy_empty_input() {
         let results = Aggregator::detect_decoy(vec![], "query");
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_engine_stats_record_success_and_failure() {
+        let stats = EngineStats::new();
+        assert!(stats.get("bing").is_none());
+
+        stats.record_success("bing");
+        stats.record_success("bing");
+        stats.record_success("mojeek");
+        stats.record_failure("bing", "boom");
+
+        let bing = stats.get("bing").expect("bing recorded");
+        assert_eq!(bing.name, "bing");
+        assert_eq!(bing.successes, 2);
+        assert_eq!(bing.failures, 1);
+        assert_eq!(bing.last_error.as_deref(), Some("boom"));
+
+        let mojeek = stats.get("mojeek").expect("mojeek recorded");
+        assert_eq!(mojeek.successes, 1);
+        assert_eq!(mojeek.failures, 0);
+        assert_eq!(mojeek.last_error, None);
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["bing", "mojeek"]
+        );
+    }
+
+    #[test]
+    fn test_engine_stats_truncates_long_last_error() {
+        let stats = EngineStats::new();
+        let long = "x".repeat(500);
+        stats.record_failure("bing", &long);
+        let stat = stats.get("bing").expect("bing recorded");
+        let last = stat.last_error.expect("last error kept");
+        assert_eq!(last.chars().count(), MAX_LAST_ERROR_CHARS);
+    }
+
+    #[test]
+    fn test_engine_stats_concurrent_recording() {
+        let stats = Arc::new(EngineStats::new());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let stats = Arc::clone(&stats);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    stats.record_success("bing");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread");
+        }
+        assert_eq!(stats.get("bing").expect("bing recorded").successes, 100);
+    }
+
+    #[tokio::test]
+    async fn test_aggregator_records_engine_stats_on_failure() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("good", 2)),
+            Arc::new(FakeEngine::failing("bad")),
+            Arc::new(FakeEngine::new("empty", 0)),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            rate_limiter,
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        let results = agg.search("test query").await.unwrap();
+        assert!(!results.is_empty());
+
+        let good = stats.get("good").expect("good recorded");
+        assert_eq!(good.successes, 1);
+        assert_eq!(good.failures, 0);
+        assert_eq!(good.last_error, None);
+
+        let bad = stats.get("bad").expect("bad recorded");
+        assert_eq!(bad.successes, 0);
+        assert_eq!(bad.failures, 1);
+        assert!(
+            bad.last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("fake failure")),
+            "last_error: {:?}",
+            bad.last_error
+        );
+
+        let empty = stats.get("empty").expect("empty recorded");
+        assert_eq!(empty.successes, 1);
+        assert_eq!(empty.failures, 0);
     }
 }

@@ -33,7 +33,7 @@ pub mod thai;
 pub mod url_safety;
 
 pub use agent::{Backend, format_answer, parse_backend, summarize};
-pub use aggregator::{Aggregator, AggregatorOptions, Freshness};
+pub use aggregator::{Aggregator, AggregatorOptions, EngineStat, EngineStats, Freshness};
 pub use cache::{Cache, CacheStats, CachedPage};
 pub use cache_search::{CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached};
 pub use compare::{
@@ -63,7 +63,7 @@ pub use prewarm::PrewarmReport;
 pub use ratelimit::TokenBucket;
 pub use reader::{ReaderOutput, extract_main_content};
 pub use research::{ResearchItem, ResearchOptions, format_research, research};
-pub use server::{AppServer, serve_stdio};
+pub use server::{AppServer, serve_stdio, serve_stdio_with_engine_stats};
 pub use sessions::Session;
 pub use structured::{MicrodataItem, StructuredData, extract_structured, format_structured};
 pub use thai::{has_thai, loose_form, normalize_thai_input, segment_for_index, word_tokens};

@@ -81,9 +81,13 @@ In pipeline terms:
 ## Admin page
 
 The admin page is a small, loopback-only HTTP interface for checking server
-status and viewing (redacted) configuration. It is **disabled by default** and
-has **no authentication** — it only accepts loopback addresses so it cannot be
-reached from the network without a proxy in front of it.
+status and viewing (redacted) configuration. It is **disabled by default**
+and has **no authentication by default** — it only accepts loopback addresses
+so it cannot be reached from the network without a proxy in front of it.
+Optionally, setting `RUSH_SEARCH_ADMIN_TOKEN` requires a matching
+`Authorization: Bearer` or `X-Admin-Token` header on every route except
+`GET /healthz` (including the dashboard); requests without a valid token get
+`401 {"error":"unauthorized"}`.
 
 ### Enable
 
@@ -98,15 +102,15 @@ Then open `http://127.0.0.1:7878` in a browser.
 
 | Path | Method | Description |
 |------|--------|-------------|
-| `/` | GET | HTML dashboard with version, uptime, cache stats, and engine list. |
-| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, engine names. |
+| `/` | GET | HTML dashboard with version, uptime, cache stats, and per-engine success/failure counters. |
+| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error}` (`last_error` is `null` until an engine fails). |
 | `/api/config` | GET | JSON: redacted configuration (no secrets/tokens/keys). |
-| `/healthz` | GET | Plain text `ok` with HTTP 200. |
+| `/healthz` | GET | Plain text `ok` with HTTP 200. Always open, even when a token is set. |
 
 All responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. No CORS headers are set.
 
-See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED` and
-`RUSH_SEARCH_ADMIN_BIND`.
+See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
+`RUSH_SEARCH_ADMIN_BIND`, and `RUSH_SEARCH_ADMIN_TOKEN`.
 
 ## Known limitations (MVP)
 
@@ -124,9 +128,11 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED` and
   hostnames are not re-resolved and pinned between the check and the request,
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
-- **Admin page has no authentication**: it is loopback-only and disabled by
-  default; anyone who can reach the loopback interface can read the
-  (redacted) status/config endpoints. Do not expose it beyond loopback.
+- **Admin page has no authentication by default**: it is loopback-only and
+  disabled by default; anyone who can reach the loopback interface can read
+  the (redacted) status/config endpoints. Setting
+  `RUSH_SEARCH_ADMIN_TOKEN` optionally requires a token header on every
+  route except `GET /healthz`. Do not expose it beyond loopback either way.
 - **The `ask` agent backend needs its own credentials**: the `api` backend
   requires an API key, and the `claude-code` / `codex` backends require that
   CLI installed and signed in. With the default `off` backend, `ask` is

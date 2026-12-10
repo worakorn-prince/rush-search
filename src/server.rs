@@ -5,7 +5,7 @@
 
 use crate::VERSION;
 use crate::agent::{Backend, format_answer, parse_backend, rank_pages_by_query_limited, summarize};
-use crate::aggregator::{Aggregator, AggregatorOptions};
+use crate::aggregator::{Aggregator, AggregatorOptions, EngineStats};
 use crate::cache::Cache;
 use crate::cache_search::{
     CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached,
@@ -49,6 +49,7 @@ pub struct AppServer {
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
     keystore: Arc<Keystore>,
+    engine_stats: Arc<EngineStats>,
 }
 
 impl Default for AppServer {
@@ -62,6 +63,15 @@ impl Default for AppServer {
 impl AppServer {
     /// Build the server, propagating configuration/cache/session errors.
     pub fn new(config: AppConfig) -> Result<Self, AppError> {
+        Self::new_with_engine_stats(config, Arc::new(EngineStats::new()))
+    }
+
+    /// Build the server recording into the shared `engine_stats` (the same
+    /// handle the admin page reports from).
+    pub fn new_with_engine_stats(
+        config: AppConfig,
+        engine_stats: Arc<EngineStats>,
+    ) -> Result<Self, AppError> {
         let engine_registry = Arc::new(EngineRegistry::default_pool());
 
         // Create cache
@@ -85,6 +95,7 @@ impl AppServer {
             cache,
             fetcher,
             keystore: Arc::new(Keystore::new(config.keystore.path.clone())),
+            engine_stats,
         })
     }
 
@@ -111,6 +122,14 @@ impl AppServer {
     /// Returns a reference to the keystore.
     pub fn keystore(&self) -> &Keystore {
         &self.keystore
+    }
+
+    /// Shared per-engine statistics recorded by every search aggregator
+    /// built from this server. Pass the same handle into the admin page
+    /// (`AdminState` / `start_admin_with_engine_stats`) so `/api/status`
+    /// reports the live counters.
+    pub fn engine_stats(&self) -> Arc<EngineStats> {
+        Arc::clone(&self.engine_stats)
     }
 }
 
@@ -516,7 +535,12 @@ impl AppServer {
 
         // Create a fresh aggregator with the query-specific options
         let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new(Arc::clone(&self.engine_registry), rate_limiter, options);
+        let aggregator = Aggregator::new_with_engine_stats(
+            Arc::clone(&self.engine_registry),
+            rate_limiter,
+            options,
+            Arc::clone(&self.engine_stats),
+        );
 
         let results = aggregator
             .search(&query)
@@ -744,7 +768,12 @@ impl AppServer {
             ..Default::default()
         };
         let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new(Arc::clone(&self.engine_registry), rate_limiter, options);
+        let aggregator = Aggregator::new_with_engine_stats(
+            Arc::clone(&self.engine_registry),
+            rate_limiter,
+            options,
+            Arc::clone(&self.engine_stats),
+        );
 
         let research_options = ResearchOptions {
             max_pages: max_results,
@@ -1161,7 +1190,12 @@ impl AppServer {
             ..Default::default()
         };
         let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new(Arc::clone(&self.engine_registry), rate_limiter, options);
+        let aggregator = Aggregator::new_with_engine_stats(
+            Arc::clone(&self.engine_registry),
+            rate_limiter,
+            options,
+            Arc::clone(&self.engine_stats),
+        );
 
         let search_results = aggregator
             .search(&args.query)
@@ -1218,7 +1252,16 @@ impl ServerHandler for AppServer {
 
 /// Bootstrap the stdio MCP server with the given configuration.
 pub async fn serve_stdio(config: AppConfig) -> anyhow::Result<()> {
-    let server = AppServer::new(config)?;
+    serve_stdio_with_engine_stats(config, Arc::new(EngineStats::new())).await
+}
+
+/// Bootstrap the stdio MCP server recording into the shared `engine_stats`
+/// (the same handle handed to the admin page).
+pub async fn serve_stdio_with_engine_stats(
+    config: AppConfig,
+    engine_stats: Arc<EngineStats>,
+) -> anyhow::Result<()> {
+    let server = AppServer::new_with_engine_stats(config, engine_stats)?;
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
@@ -1227,6 +1270,24 @@ pub async fn serve_stdio(config: AppConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_app_server_engine_stats_handle_is_shared() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = AppConfig::default();
+        config.cache.cache_dir = temp.path().to_path_buf();
+        config.cache.prewarm_enabled = false;
+        let server = AppServer::new(config).expect("server builds");
+
+        let first = server.engine_stats();
+        let second = server.engine_stats();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        first.record_failure("bing", "boom");
+        let stat = second.get("bing").expect("failure recorded");
+        assert_eq!(stat.failures, 1);
+        assert_eq!(stat.last_error.as_deref(), Some("boom"));
+    }
 
     #[test]
     fn test_search_views_preserves_all_fields() {

@@ -3,10 +3,11 @@
 //! Optionally serves a loopback-only admin HTTP page.
 
 use clap::{Parser, Subcommand};
-use rush_search::admin::{parse_admin_bind, start_admin};
+use rush_search::admin::{parse_admin_bind, start_admin_with_engine_stats};
+use rush_search::aggregator::EngineStats;
 use rush_search::cache::Cache;
 use rush_search::config::{AppConfig, resolve_log_level};
-use rush_search::serve_stdio;
+use rush_search::serve_stdio_with_engine_stats;
 use std::io;
 use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -75,17 +76,38 @@ async fn main() {
 
     tracing::info!("rush-search starting (version {})", rush_search::VERSION);
 
+    // Shared with the MCP server below so /api/status reports live counters.
+    let engine_stats = Arc::new(EngineStats::new());
+
     // --- Admin HTTP page (loopback-only, disabled by default) ---
     if config.admin.enabled {
         match parse_admin_bind(&config.admin.bind) {
             Ok(bind) => match Cache::new(&config) {
                 Ok(cache) => {
                     let cache = Arc::new(cache);
-                    match start_admin(config.clone(), cache, bind).await {
+                    match start_admin_with_engine_stats(
+                        config.clone(),
+                        cache,
+                        bind,
+                        Arc::clone(&engine_stats),
+                    )
+                    .await
+                    {
                         Ok((addr, _handle)) => {
+                            let auth_note = if config
+                                .admin
+                                .token
+                                .as_deref()
+                                .is_some_and(|token| !token.trim().is_empty())
+                            {
+                                "token required except /healthz"
+                            } else {
+                                "no auth"
+                            };
                             tracing::warn!(
-                                "admin listening on http://{} (loopback-only, no auth)",
-                                addr
+                                "admin listening on http://{} (loopback-only, {})",
+                                addr,
+                                auth_note
                             );
                         }
                         Err(e) => {
@@ -103,7 +125,7 @@ async fn main() {
         }
     }
 
-    if let Err(e) = serve_stdio(config).await {
+    if let Err(e) = serve_stdio_with_engine_stats(config, engine_stats).await {
         tracing::error!("rush-search server error: {e}");
         std::process::exit(1);
     }

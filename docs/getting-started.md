@@ -322,6 +322,12 @@ Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults.
 See the full variable table in the
 [Configuration reference](configuration.md).
 
+Note on the admin page: it is loopback-only with no authentication by
+default. If you set `RUSH_SEARCH_ADMIN_TOKEN`, requests to every admin
+route except `GET /healthz` (including the dashboard at `/`) must send
+that token in an `Authorization: Bearer <token>` or
+`X-Admin-Token: <token>` header, or they receive `401`.
+
 ## MCP Tools (14)
 
 | Tool | Arguments | Default format | What it does |

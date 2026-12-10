@@ -82,10 +82,30 @@ pub struct AgentConfig {
 }
 
 /// Admin page settings (loopback-only HTTP status/config).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AdminConfig {
     pub enabled: bool,
     pub bind: String,
+    /// Optional bearer token for the admin HTTP page
+    /// (env `RUSH_SEARCH_ADMIN_TOKEN`). `None` keeps the original
+    /// behaviour: loopback-only with no authentication. The value is
+    /// never rendered by `redact_config` or written to logs (see the
+    /// redacting `Debug` impl below).
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token = match &self.token {
+            Some(_) => "<redacted>",
+            None => "<none>",
+        };
+        f.debug_struct("AdminConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field("token", &token)
+            .finish()
+    }
 }
 
 /// Paper-graph settings for the `paper_graph` tool (OpenAlex primary,
@@ -183,6 +203,7 @@ impl Default for AppConfig {
             admin: AdminConfig {
                 enabled: false,
                 bind: "127.0.0.1:7878".to_string(),
+                token: None,
             },
         }
     }
@@ -414,6 +435,14 @@ impl AppConfig {
             if !trimmed.is_empty() {
                 config.admin.bind = trimmed.to_string();
             }
+        }
+        if let Some(v) = get("RUSH_SEARCH_ADMIN_TOKEN") {
+            let trimmed = v.trim();
+            config.admin.token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
 
         tracing::debug!(config = ?config, "loaded app configuration");
@@ -812,6 +841,45 @@ mod tests {
         .expect("admin env override should load");
         assert!(config.admin.enabled);
         assert_eq!(config.admin.bind, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn test_admin_token_default_none() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.admin.token, None);
+    }
+
+    #[test]
+    fn test_admin_token_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_ADMIN_TOKEN", "test-admin-token-037")]).into_iter(),
+        )
+        .expect("admin token override should load");
+        assert_eq!(config.admin.token, Some("test-admin-token-037".to_string()));
+    }
+
+    #[test]
+    fn test_admin_token_empty_env_is_none() {
+        for value in ["", "   ", "\t "] {
+            let config = AppConfig::from_env_vars(
+                env_map(&[("RUSH_SEARCH_ADMIN_TOKEN", value)]).into_iter(),
+            )
+            .expect("empty admin token should load");
+            assert_eq!(config.admin.token, None, "value {value:?} should be None");
+        }
+    }
+
+    #[test]
+    fn test_admin_token_debug_redacts_value() {
+        let mut config = AppConfig::default();
+        config.admin.token = Some("test-admin-token-037".to_string());
+        let debug = format!("{:?}", config.admin);
+        assert!(
+            !debug.contains("test-admin-token-037"),
+            "admin token leaked into Debug output"
+        );
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]

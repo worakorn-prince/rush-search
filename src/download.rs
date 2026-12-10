@@ -60,17 +60,29 @@ pub struct DownloadResult {
 ///
 /// The last path segment is kept (so `../../etc/passwd` becomes `passwd`),
 /// path separators, control characters, `..` sequences and every character
-/// other than Unicode alphanumerics plus `.`, `-`, `_` are removed, leading and
-/// trailing dots/spaces are trimmed, the result is capped at
-/// [`MAX_FILENAME_CHARS`] characters and [`MAX_FILENAME_BYTES`] UTF-8 bytes, and
-/// Windows reserved device stems (`nul`, `con`, `com1`, ...) get a trailing
-/// underscore. An empty result falls back to `"download"`.
+/// other than Unicode alphanumerics (plus Thai combining marks, so Thai
+/// tone marks and above/below vowels survive) plus `.`, `-`, `_` are
+/// removed, leading and trailing dots/spaces are trimmed, the result is
+/// capped at [`MAX_FILENAME_CHARS`] characters and [`MAX_FILENAME_BYTES`]
+/// UTF-8 bytes, and Windows reserved device stems (`nul`, `con`, `com1`,
+/// ...) get a trailing underscore. An empty result falls back to
+/// `"download"`.
 pub fn sanitize_filename(raw: &str) -> String {
     let last_segment = raw.rsplit(['/', '\\']).next().unwrap_or("");
 
     let mut filtered: String = last_segment
         .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .filter(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '-'
+                        | '_'
+                        | '\u{0E31}'
+                        | '\u{0E34}'..='\u{0E3A}'
+                        | '\u{0E47}'..='\u{0E4E}'
+                )
+        })
         .collect();
 
     while filtered.contains("..") {
@@ -422,6 +434,59 @@ mod tests {
     fn test_sanitize_filename_keeps_unicode_and_extension() {
         assert_eq!(sanitize_filename("รายงาน-2569.pdf"), "รายงาน-2569.pdf");
         assert_eq!(sanitize_filename("my_file-01.tar.gz"), "my_file-01.tar.gz");
+    }
+
+    #[test]
+    fn test_sanitize_filename_keeps_thai_tone_marks() {
+        assert_eq!(sanitize_filename("รายงาน_มกราคม.pdf"), "รายงาน_มกราคม.pdf");
+        assert_eq!(sanitize_filename("ที่_ได้_ป่า.pdf"), "ที่_ได้_ป่า.pdf");
+        assert_eq!(sanitize_filename("ข้อมูล-2569.txt"), "ข้อมูล-2569.txt");
+        assert_eq!(sanitize_filename("กำแพง_น้ำตก.docx"), "กำแพง_น้ำตก.docx");
+    }
+
+    #[test]
+    fn test_derive_filename_percent_decodes() {
+        assert_eq!(
+            derive_filename("https://example.com/files/my%20report.pdf"),
+            "my report.pdf"
+        );
+        assert_eq!(
+            derive_filename("https://example.com/files/a%2Db.pdf"),
+            "a-b.pdf"
+        );
+    }
+
+    #[test]
+    fn test_derive_filename_strips_query_and_fragment() {
+        assert_eq!(
+            derive_filename("https://example.com/files/report.pdf?download=1#page=2"),
+            "report.pdf"
+        );
+        assert_eq!(
+            derive_filename("https://example.com/files/report.pdf#frag"),
+            "report.pdf"
+        );
+    }
+
+    #[test]
+    fn test_derive_filename_thai_from_url() {
+        assert_eq!(
+            derive_filename("https://example.com/files/รายงาน_มกราคม.pdf"),
+            "รายงาน_มกราคม.pdf"
+        );
+        assert_eq!(
+            sanitize_filename(&derive_filename(
+                "https://example.com/files/%E0%B8%97%E0%B8%B5%E0%B9%88.pdf"
+            )),
+            "ที่.pdf"
+        );
+    }
+
+    #[test]
+    fn test_derive_filename_fallback_when_no_name() {
+        assert_eq!(derive_filename("https://example.com/"), "download");
+        assert_eq!(derive_filename("https://example.com"), "download");
+        assert_eq!(derive_filename("not a url"), "download");
     }
 
     #[test]
