@@ -53,7 +53,8 @@ Full details for all three methods: [docs/getting-started.md](docs/getting-start
 Copy this prompt to your agent (OpenCode / Claude Code / Codex):
 
 ```text
-Install rush-search on this machine: clone/open the repo, build release
+Install rush-search on this machine: clone https://github.com/worakorn-prince/rush-search
+(or open the existing local checkout if already present), then build release
 (Windows: scripts\cargo.cmd build --release; macOS/Linux: cargo build --release),
 run bootstrap.bat / ./bootstrap.sh, verify the harness `mcp list` shows
 rush-search, confirm `ping` returns `pong`, and report the result.

@@ -17,7 +17,7 @@ Codex) as-is:
 ```text
 Please install rush-search (Search MCP Server) on this machine by following these steps in order:
 
-1. Clone this project (if it is not on this machine yet) or open the existing rush-search project folder.
+1. Clone https://github.com/worakorn-prince/rush-search (if it is not on this machine yet) or open the existing rush-search project folder.
 2. Build a release build from the project folder:
    - Windows: scripts\cargo.cmd build --release
    - macOS/Linux: cargo build --release

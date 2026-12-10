@@ -55,7 +55,7 @@ openalex, pubmed, and github.
 ```text
 ช่วยติดตั้ง rush-search (Search MCP Server) ให้เครื่องนี้หน่อย โดยทำตามขั้นตอนต่อไปนี้ทีละขั้น:
 
-1. โคลนโปรเจกต์นี้ (ถ้ายังไม่มีในเครื่อง) หรือเปิดโฟลเดอร์โปรเจกต์ rush-search ที่มีอยู่
+1. โคลน https://github.com/worakorn-prince/rush-search (ถ้ายังไม่มีในเครื่อง) หรือเปิดโฟลเดอร์โปรเจกต์ rush-search ที่มีอยู่
 2. Build แบบ release จากโฟลเดอร์โปรเจกต์:
    - Windows: scripts\cargo.cmd build --release
    - macOS/Linux: cargo build --release
