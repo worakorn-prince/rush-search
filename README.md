@@ -34,11 +34,11 @@
 - **Search** — 11 engines concurrently (web, reference, academic, code, news), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
 - **Fetch** — a single URL or a batch of up to 50 URLs behind an SSRF guard with manually validated redirects, reader-mode extraction, and SQLite caching (optional browser fallback for JavaScript pages).
 - **Research** — search, then fetch the full extracted content of the top results in one call.
-- **Ask** — summarize the top fetched pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
+- **Ask** — fetch a candidate pool of up to 3× the requested pages, rank them by query relevance (title matches outweigh content matches, Thai-aware tokenization), then summarize the top pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
 - **cache_search** — full-text search (SQLite FTS5) over pages already fetched and cached, with collapsed snippets.
 - **extract_structured / compare** — pull JSON-LD, Open Graph, Twitter Card, meta and microdata from a page, or lexically compare 2–10 pages.
 - **download / read_doc** — SSRF-guarded file downloads into a local directory, and PDF/DOCX text extraction from a URL or a sandboxed local file.
-- **paper_graph** — build an OpenAlex citation graph (references/citations) for an academic work.
+- **paper_graph** — build a citation graph (references/citations) for an academic work: OpenAlex first, with Crossref (root) and Semantic Scholar (references/citations) fallbacks when OpenAlex has gaps.
 - **Formats & cache** — JSON or Markdown per tool call; everything is cached locally with TTL expiry and LRU eviction.
 
 <a id="install"></a>
@@ -134,8 +134,8 @@ A `pong` reply means the installation works.
 | `compare` | Fetch 2–10 URLs and compare size, Jaccard similarity, and shared/unique terms. |
 | `download` | SSRF-guarded download of a file into `RUSH_SEARCH_DOWNLOAD_DIR`, with size cap and no overwrites. |
 | `read_doc` | Extract text from a PDF/DOCX via URL or a local file inside the sandbox dir. |
-| `paper_graph` | OpenAlex citation graph (references/citations) for a DOI/arXiv/OpenAlex ID. |
-| `ask` | Summarize top fetched results with citations, via the configured agent backend. |
+| `paper_graph` | Citation graph (references/citations) for a DOI/arXiv/OpenAlex ID or title text — OpenAlex primary, Crossref/Semantic Scholar fallbacks. |
+| `ask` | Rank fetched candidate pages by query relevance, then summarize the top ones with citations, via the configured agent backend. |
 
 Argument details, defaults, and limits for every tool:
 [MCP Tools (14) in docs/getting-started.md](docs/getting-started.md#mcp-tools-14).

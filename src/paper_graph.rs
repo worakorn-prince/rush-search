@@ -2,13 +2,24 @@
 //!
 //! Resolves a DOI / arXiv / OpenAlex identifier to an OpenAlex work, then
 //! fetches its references and/or citations from the OpenAlex API and formats
-//! the result as JSON or Markdown. Fully offline-testable via a loopback
-//! OpenAlex mock (base URL overridden with `RUSH_SEARCH_OPENALEX_BASE_URL`).
+//! the result as JSON or Markdown. OpenAlex is the primary source: when it
+//! resolves the root and returns references/citations, behaviour is
+//! unchanged. Fallbacks fill the gaps: Crossref resolves the root (by DOI
+//! or by title text query) when OpenAlex cannot, and Semantic Scholar
+//! supplies references/citations when an OpenAlex side comes back empty.
+//! Fully offline-testable via loopback mocks for all three sources (base
+//! URLs configured through [`crate::config::PaperConfig`]).
 
+use crate::config::PaperConfig;
 use crate::error::AppError;
 use crate::formatting::OutputFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
+
+/// Timeout applied to Crossref / Semantic Scholar fallback requests so a
+/// hanging fallback source cannot stall the whole call.
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// OpenAlex paper node produced by [`parse_work`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,22 +352,258 @@ fn extract_doi(value: Option<&Value>) -> Option<String> {
     Some(stripped.to_string())
 }
 
-/// Fetch the OpenAlex paper graph for `identifier`.
+/// Unwrap a Crossref response envelope to the work object: a DOI lookup
+/// returns `{"message": {work}}`, a title query returns
+/// `{"message": {"items": [work, ...]}}`, and a bare work object passes
+/// through unchanged.
+fn unwrap_crossref_work(value: &Value) -> Option<&Value> {
+    if let Some(message) = value.get("message") {
+        if let Some(items) = message.get("items").and_then(|v| v.as_array()) {
+            return items.first();
+        }
+        return Some(message);
+    }
+    Some(value)
+}
+
+/// Year from a Crossref `issued`/`published`-style date-parts object:
+/// `{"date-parts": [[2021, 3, 15]]}` -> `2021`.
+fn crossref_year(work: &Value) -> Option<i32> {
+    for key in [
+        "issued",
+        "published",
+        "published-print",
+        "published-online",
+        "created",
+    ] {
+        if let Some(year) = work
+            .get(key)
+            .and_then(|v| v.get("date-parts"))
+            .and_then(|v| v.as_array())
+            .and_then(|parts| parts.first())
+            .and_then(|first| first.as_array())
+            .and_then(|date| date.first())
+            .and_then(|y| y.as_i64())
+        {
+            return Some(year as i32);
+        }
+    }
+    None
+}
+
+/// Parse a Crossref work (DOI lookup response, title-query response, or a
+/// bare work object) into a [`PaperNode`].
 ///
-/// - root: `GET {base}/works/{identifier}` (identifier percent-encoded)
-/// - references (when direction includes): `GET {base}/works?filter=openalex_id:W1|W2|...&per-page={limit}`
-/// - citations (when direction includes): `GET {base}/works?filter=cites:{root_id}&per-page={limit}&sort=cited_by_count:desc`
+/// Reads `title[0]`, `DOI`, `URL`, the year from `issued`/`date-parts`
+/// (with `published*`/`created` as fallbacks), up to 5 authors from the
+/// `author[].family` names, and `is-referenced-by-count` as
+/// `cited_by_count` when present. Returns `None` when neither a title, a
+/// DOI, nor a URL is present.
+pub fn parse_crossref_work(value: &Value) -> Option<PaperNode> {
+    let work = unwrap_crossref_work(value)?;
+
+    let doi = extract_doi(work.get("DOI"));
+    let url = work
+        .get("URL")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+
+    let title = work
+        .get("title")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .find(|s| !s.trim().is_empty())
+        })
+        .map(|s| s.to_string());
+
+    let id = doi
+        .clone()
+        .or_else(|| url.clone())
+        .or_else(|| title.clone())?;
+    let title = title.unwrap_or_else(|| id.clone());
+
+    let authors = work
+        .get("author")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.get("family")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| a.get("name").and_then(|v| v.as_str()))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cited_by_count = work.get("is-referenced-by-count").and_then(|v| v.as_u64());
+
+    Some(PaperNode {
+        id,
+        title,
+        doi,
+        url,
+        year: crossref_year(work),
+        authors,
+        cited_by_count,
+    })
+}
+
+/// Parse one Semantic Scholar paper object (also used for nested
+/// `references[]` / `citations[]` entries) into a short [`PaperNode`].
 ///
-/// Reference/citation fetch failures are recorded as warnings (do not fail the
-/// whole call); a root fetch failure fails the call. A `mailto` query param is
-/// appended when present in the environment (best effort) to avoid rate limits.
-pub async fn fetch_paper_graph(
+/// Reads `paperId` (falling back to `url`, then `title`) as the id,
+/// `title`, `url`, optional `year`, up to 5 author `name`s, the DOI from
+/// `externalIds.DOI` when present, and `citationCount` when present.
+/// Returns `None` when the entry has no usable identifier or title.
+pub fn parse_semantic_scholar_paper(value: &Value) -> Option<PaperNode> {
+    let title = value
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let url = value
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let doi = value
+        .get("externalIds")
+        .and_then(|ext| extract_doi(ext.get("DOI")));
+
+    let id = value
+        .get("paperId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| url.clone())
+        .or_else(|| doi.clone())
+        .or_else(|| title.clone())?;
+    let title = title.unwrap_or_else(|| id.clone());
+    let url = url.or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+
+    let year = value.get("year").and_then(|v| v.as_i64()).map(|y| y as i32);
+    let authors = value
+        .get("authors")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cited_by_count = value.get("citationCount").and_then(|v| v.as_u64());
+
+    Some(PaperNode {
+        id,
+        title,
+        doi,
+        url,
+        year,
+        authors,
+        cited_by_count,
+    })
+}
+
+fn parse_semantic_scholar_side(value: &Value, key: &str, limit: usize) -> (Vec<PaperNode>, bool) {
+    let Some(arr) = value.get(key).and_then(|v| v.as_array()) else {
+        return (Vec::new(), false);
+    };
+    let truncated = arr.len() > limit;
+    let mut nodes: Vec<PaperNode> = arr
+        .iter()
+        .filter_map(parse_semantic_scholar_paper)
+        .collect();
+    if nodes.len() > limit {
+        nodes.truncate(limit);
+    }
+    (nodes, truncated)
+}
+
+/// Split a Semantic Scholar paper response into `(references, citations,
+/// truncated)`, each side capped at `limit` entries.
+pub fn parse_semantic_scholar_refs_citations(
+    value: &Value,
+    limit: usize,
+) -> (Vec<PaperNode>, Vec<PaperNode>, bool) {
+    let (references, refs_truncated) = parse_semantic_scholar_side(value, "references", limit);
+    let (citations, citations_truncated) = parse_semantic_scholar_side(value, "citations", limit);
+    (references, citations, refs_truncated || citations_truncated)
+}
+
+/// Extract a bare DOI from an identifier in any of the forms accepted by
+/// [`resolve_identifier`] (bare `10....`, `doi:...`, `https://doi.org/...`)
+/// plus bare/URL arXiv ids (mapped to their `10.48550/arXiv.<id>` DOI).
+/// Returns `None` for OpenAlex ids and free-text titles.
+fn extract_doi_from_identifier(identifier: &str) -> Option<String> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = stripped_prefix_case(trimmed, "https://doi.org/") {
+        let rest = rest.trim().trim_end_matches('/');
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if let Some(rest) = stripped_prefix_case(trimmed, "doi:") {
+        let rest = rest.trim().trim_end_matches('/');
+        if rest.starts_with("10.") {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if trimmed.starts_with("10.") {
+        return Some(trimmed.trim_end_matches('/').to_string());
+    }
+    if let Some(rest) = stripped_prefix_case(trimmed, "https://arxiv.org/abs/") {
+        let id = rest.trim().trim_end_matches('/');
+        if is_arxiv_id(id) {
+            return Some(format!("10.48550/arXiv.{id}"));
+        }
+        return None;
+    }
+    if is_arxiv_id(trimmed) {
+        return Some(format!("10.48550/arXiv.{trimmed}"));
+    }
+    None
+}
+
+/// Fetch text with the fallback timeout applied. Used for Crossref and
+/// Semantic Scholar fallback requests only; the OpenAlex primary path
+/// keeps relying on the shared client's timeout exactly as before.
+async fn fetch_text_with_fallback_timeout(
+    http: &crate::httpfetch::HttpFetcher,
+    url: &str,
+) -> Result<String, AppError> {
+    match tokio::time::timeout(FALLBACK_TIMEOUT, http.fetch_text(url)).await {
+        Ok(result) => result,
+        Err(_) => Err(AppError::FetchError(format!(
+            "fallback request timed out after {}s: {url}",
+            FALLBACK_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Fetch the OpenAlex root work: `GET {base}/works/{identifier}`
+/// (identifier percent-encoded). Returns the raw JSON value plus the
+/// parsed [`PaperNode`].
+async fn fetch_openalex_root(
     http: &crate::httpfetch::HttpFetcher,
     base_url: &str,
     identifier: &str,
-    direction: Direction,
-    options: &PaperGraphOptions,
-) -> Result<PaperGraph, AppError> {
+) -> Result<(Value, PaperNode), AppError> {
     let root_url = build_work_url(base_url, identifier)?;
     let root_text = http
         .fetch_text(&root_url)
@@ -367,52 +614,242 @@ pub async fn fetch_paper_graph(
     let root = parse_work(&root_value).ok_or_else(|| {
         AppError::FetchError(format!("root work '{identifier}' could not be parsed"))
     })?;
+    Ok((root_value, root))
+}
 
-    let mut graph = PaperGraph {
-        root,
-        source: "openalex".to_string(),
+/// Fetch the root work from Crossref as the fallback when OpenAlex cannot
+/// resolve it. DOI-form identifiers use `GET {base}/works/<doi>`; anything
+/// else is treated as a title: `GET {base}/works?query.title=<q>&rows=1`.
+async fn fetch_crossref_root(
+    http: &crate::httpfetch::HttpFetcher,
+    base_url: &str,
+    identifier: &str,
+) -> Result<PaperNode, AppError> {
+    let base = base_url.trim_end_matches('/');
+    let url = match extract_doi_from_identifier(identifier) {
+        Some(doi) => format!("{base}/works/{}", urlencoding::encode(&doi)),
+        None => format!(
+            "{base}/works?query.title={}&rows=1",
+            urlencoding::encode(identifier.trim())
+        ),
+    };
+    let text = fetch_text_with_fallback_timeout(http, &url)
+        .await
+        .map_err(|e| AppError::FetchError(format!("crossref root fetch failed: {e}")))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::FetchError(format!("crossref root JSON parse failed: {e}")))?;
+    parse_crossref_work(&value).ok_or_else(|| {
+        AppError::FetchError(format!("crossref root '{identifier}' could not be parsed"))
+    })
+}
+
+/// Fetch references/citations for `root` from Semantic Scholar:
+/// `GET {base}/paper/<id>?fields=title,references.title,references.url,citations.title,citations.url`
+/// where `<id>` is `DOI:<doi>` when the root has a DOI, else the root id.
+async fn fetch_semantic_scholar_graph(
+    http: &crate::httpfetch::HttpFetcher,
+    base_url: &str,
+    root: &PaperNode,
+    limit: usize,
+) -> Result<(Vec<PaperNode>, Vec<PaperNode>, bool), AppError> {
+    let base = base_url.trim_end_matches('/');
+    let id_spec = match &root.doi {
+        Some(doi) => format!("DOI:{doi}"),
+        None => root.id.clone(),
+    };
+    let url = format!(
+        "{base}/paper/{}?fields=title,references.title,references.url,citations.title,citations.url",
+        urlencoding::encode(&id_spec)
+    );
+    let text = fetch_text_with_fallback_timeout(http, &url)
+        .await
+        .map_err(|e| AppError::FetchError(format!("semantic scholar request failed: {e}")))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::FetchError(format!("semantic scholar JSON parse failed: {e}")))?;
+    Ok(parse_semantic_scholar_refs_citations(&value, limit))
+}
+
+/// Fill any requested-but-empty references/citations side of `graph` from
+/// Semantic Scholar. `refs_warning`/`citations_warning` are the warnings
+/// the OpenAlex path produced for the empty sides: when a side is filled
+/// its original warning is replaced by a fallback note, and when it stays
+/// empty the original warning is kept verbatim.
+async fn apply_semantic_scholar_fallback(
+    http: &crate::httpfetch::HttpFetcher,
+    semanticscholar_base_url: &str,
+    graph: &mut PaperGraph,
+    direction: Direction,
+    options: &PaperGraphOptions,
+    mut refs_warning: Option<String>,
+    mut citations_warning: Option<String>,
+) {
+    let need_refs =
+        matches!(direction, Direction::References | Direction::Both) && graph.references.is_empty();
+    let need_citations =
+        matches!(direction, Direction::Citations | Direction::Both) && graph.citations.is_empty();
+
+    if need_refs || need_citations {
+        if let Ok((refs, citations, truncated)) =
+            fetch_semantic_scholar_graph(http, semanticscholar_base_url, &graph.root, options.limit)
+                .await
+        {
+            if truncated {
+                graph.truncated = true;
+            }
+            if need_refs && !refs.is_empty() {
+                graph.references = refs;
+                refs_warning = None;
+                graph
+                    .warnings
+                    .push("references from Semantic Scholar fallback".to_string());
+            }
+            if need_citations && !citations.is_empty() {
+                graph.citations = citations;
+                citations_warning = None;
+                graph
+                    .warnings
+                    .push("citations from Semantic Scholar fallback".to_string());
+            }
+        }
+    }
+
+    if let Some(w) = refs_warning {
+        graph.warnings.push(w);
+    }
+    if let Some(w) = citations_warning {
+        graph.warnings.push(w);
+    }
+}
+
+/// Fetch the paper graph for `identifier` using the configured sources.
+///
+/// OpenAlex is tried first and behaves exactly as before when it succeeds:
+/// - root: `GET {base}/works/{identifier}` (identifier percent-encoded)
+/// - references (when direction includes): `GET {base}/works?filter=openalex_id:W1|W2|...&per-page={limit}`
+/// - citations (when direction includes): `GET {base}/works?filter=cites:{root_id}&per-page={limit}&sort=cited_by_count:desc`
+///
+/// When OpenAlex cannot resolve the root, Crossref is tried as the root
+/// fallback (see [`fetch_crossref_root`]) and `source` becomes
+/// `"crossref"` with a warning noting the fallback. Whenever a requested
+/// references/citations side comes back empty from OpenAlex (including
+/// citations skipped because the root id is not an OpenAlex id), Semantic
+/// Scholar is tried to fill that side; sides that stay empty keep their
+/// original warnings. Reference/citation fetch failures are recorded as
+/// warnings (do not fail the whole call); a root failure in every source
+/// fails the call.
+pub async fn fetch_paper_graph_with_config(
+    http: &crate::httpfetch::HttpFetcher,
+    config: &PaperConfig,
+    identifier: &str,
+    direction: Direction,
+    options: &PaperGraphOptions,
+) -> Result<PaperGraph, AppError> {
+    match fetch_openalex_root(http, &config.openalex_base_url, identifier).await {
+        Ok((root_value, root)) => {
+            let mut graph = PaperGraph {
+                root,
+                source: "openalex".to_string(),
+                ..Default::default()
+            };
+            let root_id = graph.root.id.clone();
+            let mut refs_warning: Option<String> = None;
+            let mut citations_warning: Option<String> = None;
+
+            if matches!(direction, Direction::References | Direction::Both) {
+                match fetch_references(http, &config.openalex_base_url, &root_value, options).await
+                {
+                    Ok((refs, truncated, warning)) => {
+                        graph.references = refs;
+                        if truncated {
+                            graph.truncated = true;
+                        }
+                        refs_warning = warning;
+                    }
+                    Err(e) => {
+                        refs_warning = Some(format!("references fetch failed: {e}"));
+                    }
+                }
+            }
+
+            if matches!(direction, Direction::Citations | Direction::Both) {
+                if is_openalex_id(&root_id) {
+                    match fetch_citations(http, &config.openalex_base_url, &root_id, options).await
+                    {
+                        Ok((cits, truncated, warning)) => {
+                            graph.citations = cits;
+                            if truncated {
+                                graph.truncated = true;
+                            }
+                            citations_warning = warning;
+                        }
+                        Err(e) => {
+                            citations_warning = Some(format!("citations fetch failed: {e}"));
+                        }
+                    }
+                } else {
+                    citations_warning =
+                        Some("root is not an OpenAlex ID; citations skipped".to_string());
+                }
+            }
+
+            apply_semantic_scholar_fallback(
+                http,
+                &config.semanticscholar_base_url,
+                &mut graph,
+                direction,
+                options,
+                refs_warning,
+                citations_warning,
+            )
+            .await;
+            Ok(graph)
+        }
+        Err(openalex_err) => {
+            let root = fetch_crossref_root(http, &config.crossref_base_url, identifier)
+                .await
+                .map_err(|e| {
+                    AppError::FetchError(format!(
+                        "root work fetch failed: {openalex_err}; crossref fallback failed: {e}"
+                    ))
+                })?;
+            let mut graph = PaperGraph {
+                root,
+                source: "crossref".to_string(),
+                warnings: vec!["OpenAlex root lookup failed; using Crossref fallback".to_string()],
+                ..Default::default()
+            };
+            apply_semantic_scholar_fallback(
+                http,
+                &config.semanticscholar_base_url,
+                &mut graph,
+                direction,
+                options,
+                None,
+                None,
+            )
+            .await;
+            Ok(graph)
+        }
+    }
+}
+
+/// Fetch the OpenAlex paper graph for `identifier`.
+///
+/// Backward-compatible wrapper around [`fetch_paper_graph_with_config`]
+/// using `base_url` as the OpenAlex base URL and the default Crossref /
+/// Semantic Scholar base URLs.
+pub async fn fetch_paper_graph(
+    http: &crate::httpfetch::HttpFetcher,
+    base_url: &str,
+    identifier: &str,
+    direction: Direction,
+    options: &PaperGraphOptions,
+) -> Result<PaperGraph, AppError> {
+    let config = PaperConfig {
+        openalex_base_url: base_url.to_string(),
         ..Default::default()
     };
-
-    let root_id = &graph.root.id;
-
-    if matches!(direction, Direction::References | Direction::Both) {
-        match fetch_references(http, base_url, &root_value, options).await {
-            Ok((refs, truncated, warning)) => {
-                graph.references = refs;
-                if truncated {
-                    graph.truncated = true;
-                }
-                if let Some(w) = warning {
-                    graph.warnings.push(w);
-                }
-            }
-            Err(e) => graph.warnings.push(format!("references fetch failed: {e}")),
-        }
-    }
-
-    if matches!(direction, Direction::Citations | Direction::Both) {
-        if is_openalex_id(root_id) {
-            match fetch_citations(http, base_url, root_id, options).await {
-                Ok((cits, truncated, warning)) => {
-                    graph.citations = cits;
-                    if truncated {
-                        graph.truncated = true;
-                    }
-                    if let Some(w) = warning {
-                        graph.warnings.push(w);
-                    }
-                }
-                Err(e) => graph.warnings.push(format!("citations fetch failed: {e}")),
-            }
-        } else {
-            graph
-                .warnings
-                .push("root is not an OpenAlex ID; citations skipped".to_string());
-        }
-    }
-
-    Ok(graph)
+    fetch_paper_graph_with_config(http, &config, identifier, direction, options).await
 }
 
 fn build_work_url(base_url: &str, identifier: &str) -> Result<String, AppError> {
@@ -804,5 +1241,396 @@ mod tests {
         assert!(text.contains("## Citations (0)"));
         assert!(text.contains("## Warnings"));
         assert!(text.contains("referenced_works is empty"));
+    }
+
+    const CROSSREF_WORK_FIXTURE: &str =
+        include_str!("../tests/fixtures/paper_graph/crossref_work.json");
+    const CROSSREF_QUERY_FIXTURE: &str =
+        include_str!("../tests/fixtures/paper_graph/crossref_query.json");
+    const SEMANTIC_SCHOLAR_FIXTURE: &str =
+        include_str!("../tests/fixtures/paper_graph/semanticscholar_paper.json");
+
+    #[test]
+    fn test_parse_crossref_work_full() {
+        let value: Value = serde_json::from_str(CROSSREF_WORK_FIXTURE).expect("fixture parses");
+        let node = parse_crossref_work(&value).expect("crossref work parses");
+        assert_eq!(node.title, "Crossref Fallback Study");
+        assert_eq!(node.doi.as_deref(), Some("10.5555/crossref.study.1"));
+        assert_eq!(node.id, "10.5555/crossref.study.1");
+        assert_eq!(node.year, Some(2021));
+        assert_eq!(
+            node.authors,
+            vec!["Lovelace", "Hopper", "Turing", "Kay", "Liskov"]
+        );
+        assert_eq!(node.cited_by_count, Some(17));
+        assert_eq!(
+            node.url.as_deref(),
+            Some("https://doi.org/10.5555/crossref.study.1")
+        );
+    }
+
+    #[test]
+    fn test_parse_crossref_work_query_envelope() {
+        let value: Value = serde_json::from_str(CROSSREF_QUERY_FIXTURE).expect("fixture parses");
+        let node = parse_crossref_work(&value).expect("crossref query item parses");
+        assert_eq!(node.title, "Crossref Title Search Study");
+        assert_eq!(node.doi.as_deref(), Some("10.5555/crossref.title.1"));
+        assert_eq!(node.year, Some(2019));
+        assert_eq!(node.authors, vec!["Ritchie"]);
+        assert_eq!(node.cited_by_count, Some(3));
+    }
+
+    #[test]
+    fn test_parse_crossref_work_minimal() {
+        let value = serde_json::json!({ "DOI": "10.1/x" });
+        let node = parse_crossref_work(&value).expect("minimal crossref work parses");
+        assert_eq!(node.id, "10.1/x");
+        assert_eq!(node.title, "10.1/x");
+        assert_eq!(node.year, None);
+        assert!(node.authors.is_empty());
+        assert_eq!(node.cited_by_count, None);
+
+        let value = serde_json::json!({ "title": ["Only A Title"] });
+        let node = parse_crossref_work(&value).expect("title-only crossref work parses");
+        assert_eq!(node.title, "Only A Title");
+        assert_eq!(node.doi, None);
+
+        assert!(parse_crossref_work(&serde_json::json!({})).is_none());
+        assert!(parse_crossref_work(&serde_json::json!({ "message": { "items": [] } })).is_none());
+    }
+
+    #[test]
+    fn test_parse_semantic_scholar_refs_citations() {
+        let value: Value = serde_json::from_str(SEMANTIC_SCHOLAR_FIXTURE).expect("fixture parses");
+        let (refs, citations, truncated) = parse_semantic_scholar_refs_citations(&value, 20);
+        assert!(!truncated);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].title, "Semantic Reference One");
+        assert_eq!(refs[0].id, "ref111");
+        assert_eq!(refs[0].doi.as_deref(), Some("10.5555/ref.1"));
+        assert_eq!(refs[0].year, Some(2020));
+        assert_eq!(refs[0].authors, vec!["Ref Author One"]);
+        assert_eq!(
+            refs[0].url.as_deref(),
+            Some("https://www.semanticscholar.org/paper/ref111")
+        );
+        assert_eq!(refs[1].title, "Semantic Reference Two");
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].title, "Semantic Citation One");
+        assert_eq!(citations[0].doi.as_deref(), Some("10.5555/cite.1"));
+
+        let (refs, _, truncated) = parse_semantic_scholar_refs_citations(&value, 1);
+        assert_eq!(refs.len(), 1);
+        assert!(truncated);
+    }
+
+    fn test_http_fetcher() -> crate::httpfetch::HttpFetcher {
+        let mut config = crate::config::AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        crate::httpfetch::HttpFetcher::from_config(&config).expect("http fetcher builds")
+    }
+
+    fn spawn_loopback<F>(handler: F) -> String
+    where
+        F: Fn(&str) -> (u16, String) + Send + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = handler(path);
+                let status_text = if status == 200 { "OK" } else { "Not Found" };
+                let response = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn not_found(_path: &str) -> (u16, String) {
+        (404, String::new())
+    }
+
+    fn paper_config(openalex: String, crossref: String, semanticscholar: String) -> PaperConfig {
+        PaperConfig {
+            openalex_base_url: openalex,
+            crossref_base_url: crossref,
+            semanticscholar_base_url: semanticscholar,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_openalex_success_unchanged_no_fallback() {
+        let openalex = spawn_loopback(|path| {
+            if path == "/works/W9000000001" {
+                let body = serde_json::json!({
+                    "id": "W9000000001",
+                    "doi": "https://doi.org/10.5555/openalex.study.9",
+                    "display_name": "OpenAlex Root",
+                    "publication_year": 2021,
+                    "authorships": [{ "author": { "display_name": "Ada Lovelace" } }],
+                    "cited_by_count": 9,
+                    "referenced_works": ["https://openalex.org/W2000000002"]
+                });
+                (200, body.to_string())
+            } else if path.starts_with("/works?filter=openalex_id:W2000000002") {
+                let body = serde_json::json!({
+                    "results": [{
+                        "id": "https://openalex.org/W2000000002",
+                        "display_name": "OpenAlex Reference",
+                        "publication_year": 2020
+                    }]
+                });
+                (200, body.to_string())
+            } else if path.starts_with("/works?filter=cites:W9000000001") {
+                let body = serde_json::json!({
+                    "results": [{
+                        "id": "https://openalex.org/W3000000003",
+                        "display_name": "OpenAlex Citation",
+                        "publication_year": 2022
+                    }]
+                });
+                (200, body.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let crossref = spawn_loopback(not_found);
+        let semanticscholar = spawn_loopback(not_found);
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        let graph = fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "W9000000001",
+            Direction::Both,
+            &PaperGraphOptions { limit: 20 },
+        )
+        .await
+        .expect("openalex graph succeeds");
+
+        assert_eq!(graph.source, "openalex");
+        assert_eq!(graph.root.title, "OpenAlex Root");
+        assert_eq!(graph.references.len(), 1);
+        assert_eq!(graph.references[0].title, "OpenAlex Reference");
+        assert_eq!(graph.citations.len(), 1);
+        assert_eq!(graph.citations[0].title, "OpenAlex Citation");
+        assert!(graph.warnings.is_empty(), "warnings: {:?}", graph.warnings);
+    }
+
+    #[tokio::test]
+    async fn test_semantic_scholar_fallback_fills_empty_openalex_sides() {
+        let openalex = spawn_loopback(|path| {
+            if path == "/works/W9000000001" {
+                let body = serde_json::json!({
+                    "id": "W9000000001",
+                    "doi": "https://doi.org/10.5555/crossref.study.1",
+                    "display_name": "OpenAlex Root",
+                    "publication_year": 2021,
+                    "referenced_works": []
+                });
+                (200, body.to_string())
+            } else if path.starts_with("/works?filter=cites:W9000000001") {
+                (200, r#"{"results":[]}"#.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let crossref = spawn_loopback(not_found);
+        let semanticscholar = spawn_loopback(|path| {
+            if path.starts_with("/paper/DOI%3A10.5555%2Fcrossref.study.1") {
+                (200, SEMANTIC_SCHOLAR_FIXTURE.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        let graph = fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "W9000000001",
+            Direction::Both,
+            &PaperGraphOptions { limit: 20 },
+        )
+        .await
+        .expect("graph succeeds via semantic scholar fallback");
+
+        assert_eq!(graph.source, "openalex");
+        assert_eq!(graph.references.len(), 2);
+        assert_eq!(graph.references[0].title, "Semantic Reference One");
+        assert_eq!(graph.references[1].title, "Semantic Reference Two");
+        assert_eq!(graph.citations.len(), 1);
+        assert_eq!(graph.citations[0].title, "Semantic Citation One");
+        assert!(
+            graph
+                .warnings
+                .iter()
+                .any(|w| w.contains("Semantic Scholar")),
+            "warnings: {:?}",
+            graph.warnings
+        );
+        assert!(
+            !graph
+                .warnings
+                .iter()
+                .any(|w| w.contains("referenced_works is empty")),
+            "warnings: {:?}",
+            graph.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_semantic_scholar_still_empty_keeps_openalex_warning() {
+        let openalex = spawn_loopback(|path| {
+            if path == "/works/W9000000001" {
+                let body = serde_json::json!({
+                    "id": "W9000000001",
+                    "display_name": "OpenAlex Root",
+                    "publication_year": 2021,
+                    "referenced_works": []
+                });
+                (200, body.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let crossref = spawn_loopback(not_found);
+        let semanticscholar = spawn_loopback(|_path| {
+            (
+                200,
+                r#"{"paperId":"s2root123","title":"OpenAlex Root","references":[]}"#.to_string(),
+            )
+        });
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        let graph = fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "W9000000001",
+            Direction::References,
+            &PaperGraphOptions { limit: 20 },
+        )
+        .await
+        .expect("graph succeeds with empty references");
+
+        assert_eq!(graph.source, "openalex");
+        assert!(graph.references.is_empty());
+        assert!(
+            graph
+                .warnings
+                .iter()
+                .any(|w| w == "referenced_works is empty"),
+            "warnings: {:?}",
+            graph.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_crossref_fallback_root_by_doi() {
+        let openalex = spawn_loopback(not_found);
+        let crossref = spawn_loopback(|path| {
+            if path.starts_with("/works/10.5555%2Fcrossref.study.1") {
+                (200, CROSSREF_WORK_FIXTURE.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let semanticscholar = spawn_loopback(|path| {
+            if path.starts_with("/paper/") {
+                (200, SEMANTIC_SCHOLAR_FIXTURE.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        let graph = fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "https://doi.org/10.5555/crossref.study.1",
+            Direction::Both,
+            &PaperGraphOptions { limit: 20 },
+        )
+        .await
+        .expect("graph succeeds via crossref fallback");
+
+        assert_eq!(graph.source, "crossref");
+        assert_eq!(graph.root.title, "Crossref Fallback Study");
+        assert_eq!(graph.root.doi.as_deref(), Some("10.5555/crossref.study.1"));
+        assert_eq!(graph.root.year, Some(2021));
+        assert_eq!(graph.root.authors.len(), 5);
+        assert_eq!(graph.root.cited_by_count, Some(17));
+        assert_eq!(graph.references.len(), 2);
+        assert_eq!(graph.references[0].title, "Semantic Reference One");
+        assert_eq!(graph.citations.len(), 1);
+        assert!(
+            graph.warnings.iter().any(|w| w.contains("Crossref")),
+            "warnings: {:?}",
+            graph.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_crossref_fallback_root_by_title_query() {
+        let openalex = spawn_loopback(not_found);
+        let crossref = spawn_loopback(|path| {
+            if path.starts_with("/works?query.title=") && path.contains("rows=1") {
+                (200, CROSSREF_QUERY_FIXTURE.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let semanticscholar = spawn_loopback(|path| {
+            if path.starts_with("/paper/") {
+                (200, SEMANTIC_SCHOLAR_FIXTURE.to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        let graph = fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "Crossref Title Search Study",
+            Direction::References,
+            &PaperGraphOptions { limit: 20 },
+        )
+        .await
+        .expect("graph succeeds via crossref title fallback");
+
+        assert_eq!(graph.source, "crossref");
+        assert_eq!(graph.root.title, "Crossref Title Search Study");
+        assert_eq!(graph.root.doi.as_deref(), Some("10.5555/crossref.title.1"));
+        assert_eq!(graph.root.year, Some(2019));
+        assert_eq!(graph.root.authors, vec!["Ritchie"]);
+        assert_eq!(graph.references.len(), 2);
+        assert!(
+            graph.warnings.iter().any(|w| w.contains("Crossref")),
+            "warnings: {:?}",
+            graph.warnings
+        );
     }
 }

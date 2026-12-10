@@ -338,14 +338,17 @@ See the full variable table in the
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
 | `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, never overwrites (collisions become `name-1.ext`, `name-2.ext`, …), and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
 | `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). Scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
-| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work via OpenAlex. Returns `root`, `references`, `citations`, `truncated`. |
-| `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Summarizes the top search results' fetched pages into a concise answer with source citations, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
+| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; when it cannot resolve the root, Crossref answers instead (by DOI, or by title text), and when a references/citations side comes back empty, Semantic Scholar fills it. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
+| `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Searches and fetches a candidate pool of up to 3× `max_results` pages (bounded by the search ceiling of 10), ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
 
 Tool argument notes:
 
 - `max_results` for `search` defaults to `10`.
 - `max_results` for `research` defaults to `5` and must be in `1..=10`.
-- `max_results` for `ask` defaults to `3` and must be in `1..=5`.
+- `max_results` for `ask` defaults to `3` and must be in `1..=5`. `ask`
+  fetches up to 3× that many candidate pages (at most 10), re-ranks them by
+  query relevance, and summarizes only the top `max_results`, so citation
+  `[1]` is the most relevant source — not merely the first search hit.
 - `limit` for `cache_search` defaults to `10` and must be in `1..=50`.
 - `urls` for `compare` must contain `2..=10` non-blank URLs; `max_chars` must
   be at least `1` when given.

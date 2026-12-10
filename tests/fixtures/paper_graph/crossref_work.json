@@ -1,0 +1,48 @@
+{
+  "status": "ok",
+  "message-type": "work",
+  "message-version": "1.0.0",
+  "message": {
+    "DOI": "10.5555/crossref.study.1",
+    "title": [
+      "Crossref Fallback Study"
+    ],
+    "URL": "https://doi.org/10.5555/crossref.study.1",
+    "issued": {
+      "date-parts": [
+        [
+          2021,
+          3,
+          15
+        ]
+      ]
+    },
+    "author": [
+      {
+        "family": "Lovelace",
+        "given": "Ada"
+      },
+      {
+        "family": "Hopper",
+        "given": "Grace"
+      },
+      {
+        "family": "Turing",
+        "given": "Alan"
+      },
+      {
+        "family": "Kay",
+        "given": "Alan"
+      },
+      {
+        "family": "Liskov",
+        "given": "Barbara"
+      },
+      {
+        "family": "Hamilton",
+        "given": "Margaret"
+      }
+    ],
+    "is-referenced-by-count": 17
+  }
+}

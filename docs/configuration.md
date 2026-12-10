@@ -51,7 +51,9 @@ two differ.
 | `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
 | `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |
 | `RUSH_SEARCH_MAX_DOC_BYTES` | `20971520` | Maximum bytes per `read_doc` call (20 MiB). |
-| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for OpenAlex API requests used by `paper_graph`. |
+| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for OpenAlex API requests used by `paper_graph` (primary source). |
+| `RUSH_SEARCH_CROSSREF_BASE_URL` | `https://api.crossref.org` | Base URL for Crossref REST API requests used by `paper_graph` when OpenAlex cannot resolve the root work (DOI lookup or title search). |
+| `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL` | `https://api.semanticscholar.org/graph/v1` | Base URL for Semantic Scholar Graph API requests used by `paper_graph` to fill references/citations that OpenAlex returned empty. |
 | `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
 | `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
 | `RUSH_SEARCH_GITHUB_TOKEN` | *(unset)* | GitHub personal access token. When set, the `github` engine sends `Authorization: Bearer` and gets a higher rate limit. Takes precedence over the keystore `github_token` entry. Not currently in the `.env.example` template. |
@@ -78,14 +80,25 @@ two differ.
   cleans expired cache entries and enforces the size limit at startup; a
   prewarm failure never prevents the server from starting.
 - **Agent backend**: `ask` only works when `RUSH_SEARCH_AGENT_BACKEND` is
-  `api`, `claude-code` or `codex`. The `api` backend needs an API key
+  `api`, `claude-code` or `codex`. Before summarizing, `ask` fetches a
+  candidate pool of up to 3× `max_results` pages and re-ranks them by query
+  relevance (title matches outweigh content matches), so citations follow
+  the ranked order. The `api` backend needs an API key
   (`RUSH_SEARCH_AGENT_API_KEY` or the keystore `agent_api_key` entry); the
   `claude-code` / `codex` backends need that CLI on `PATH`.
 - **Admin page**: disabled by default, loopback-only and unauthenticated —
   see [Admin page](design-and-limitations.md#admin-page).
-- **Paper graph**: `paper_graph` looks up citations on OpenAlex; its base
-  URL is `RUSH_SEARCH_OPENALEX_BASE_URL` (default
-  `https://api.openalex.org`).
+- **Paper graph**: `paper_graph` looks up citations on OpenAlex first
+  (base URL `RUSH_SEARCH_OPENALEX_BASE_URL`, default
+  `https://api.openalex.org`). When OpenAlex cannot resolve the root work,
+  Crossref is used as the fallback root source (base URL
+  `RUSH_SEARCH_CROSSREF_BASE_URL`, default `https://api.crossref.org`;
+  DOI identifiers use `/works/<doi>`, free text uses a title query), and
+  the result's `source` field reports `crossref` with a warning. When a
+  references/citations side comes back empty from OpenAlex, Semantic
+  Scholar fills it (base URL `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL`,
+  default `https://api.semanticscholar.org/graph/v1`); sides that stay
+  empty keep their original warnings.
 
 ## Keystore (credentials)
 

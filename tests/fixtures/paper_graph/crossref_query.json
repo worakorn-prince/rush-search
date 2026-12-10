@@ -1,0 +1,33 @@
+{
+  "status": "ok",
+  "message-type": "work-list",
+  "message-version": "1.0.0",
+  "message": {
+    "total-results": 1,
+    "items": [
+      {
+        "DOI": "10.5555/crossref.title.1",
+        "title": [
+          "Crossref Title Search Study"
+        ],
+        "URL": "https://doi.org/10.5555/crossref.title.1",
+        "issued": {
+          "date-parts": [
+            [
+              2019,
+              7,
+              1
+            ]
+          ]
+        },
+        "author": [
+          {
+            "family": "Ritchie",
+            "given": "Dennis"
+          }
+        ],
+        "is-referenced-by-count": 3
+      }
+    ]
+  }
+}

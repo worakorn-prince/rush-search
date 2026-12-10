@@ -4,7 +4,7 @@
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
-use crate::agent::{Backend, format_answer, parse_backend, summarize};
+use crate::agent::{Backend, format_answer, parse_backend, rank_pages_by_query_limited, summarize};
 use crate::aggregator::{Aggregator, AggregatorOptions};
 use crate::cache::Cache;
 use crate::cache_search::{
@@ -24,7 +24,8 @@ use crate::formatting::{
 use crate::httpfetch::HttpFetcher;
 use crate::keystore::Keystore;
 use crate::paper_graph::{
-    Direction, PaperGraphOptions, fetch_paper_graph, format_paper_graph, resolve_identifier,
+    Direction, PaperGraphOptions, fetch_paper_graph_with_config, format_paper_graph,
+    resolve_identifier,
 };
 use crate::prewarm::prewarm;
 use crate::ratelimit::TokenBucket;
@@ -1023,10 +1024,10 @@ impl AppServer {
         }
     }
 
-    /// Return the references and/or citations of an academic work via OpenAlex.
+    /// Return the references and/or citations of an academic work via OpenAlex (Crossref/Semantic Scholar fallbacks).
     #[tool(
         name = "paper_graph",
-        description = "Use when you need to see the works that cite or are cited by a DOI, arXiv ID, or OpenAlex work. Data comes from the OpenAlex API; this is not full-text search (use `search`) and not web-page metadata (use `extract_structured`). Returns JSON by default; pass format=\"markdown\" for readable text."
+        description = "Use when you need to see the works that cite or are cited by a DOI, arXiv ID, OpenAlex work, or title text. Data comes primarily from the OpenAlex API, with Crossref root and Semantic Scholar references/citations fallbacks when OpenAlex has no match; this is not full-text search (use `search`) and not web-page metadata (use `extract_structured`). Returns JSON by default; pass format=\"markdown\" for readable text."
     )]
     async fn paper_graph(
         &self,
@@ -1066,16 +1067,18 @@ impl AppServer {
 
         let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
 
+        // Known identifier forms are resolved for OpenAlex; free-text input
+        // passes through so the Crossref title-search fallback can handle it.
         let resolved = resolve_identifier(&args.identifier)
-            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32602), e.to_string(), None))?;
+            .unwrap_or_else(|_| args.identifier.trim().to_string());
 
         let options = PaperGraphOptions { limit };
         let fetcher = HttpFetcher::from_config(&self.config)
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
-        let graph = fetch_paper_graph(
+        let graph = fetch_paper_graph_with_config(
             &fetcher,
-            &self.config.paper.openalex_base_url,
+            &self.config.paper,
             &resolved,
             direction,
             &options,
@@ -1092,7 +1095,7 @@ impl AppServer {
     /// Summarize search results with citations via the configured agent backend.
     #[tool(
         name = "ask",
-        description = "Use when you want a concise summary with source citations. Requires an agent backend (RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex) and an API key or CLI tool. Returns Markdown by default; pass format=\"json\" for structured output. For raw search results use `search` or `research`."
+        description = "Use when you want a concise summary with source citations. A larger candidate pool of fetched pages is ranked by query relevance (title matches outweigh content matches) before summarization, so citation [1] is the most relevant source. Requires an agent backend (RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex) and an API key or CLI tool. Returns Markdown by default; pass format=\"json\" for structured output. For raw search results use `search` or `research`."
     )]
     async fn ask(&self, params: Parameters<AskArgs>) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
@@ -1148,8 +1151,12 @@ impl AppServer {
             ));
         }
 
+        // Candidate pool: search/fetch up to 3x `max_results` pages (bounded
+        // by the existing search ceiling of 10), rank them by query
+        // relevance, then keep the top `max_results` for summarization.
+        let candidate_count = (max_results * 3).min(10);
         let options = AggregatorOptions {
-            max_results,
+            max_results: candidate_count,
             concurrency_limit: self.config.network.max_concurrent_fetch,
             ..Default::default()
         };
@@ -1161,13 +1168,14 @@ impl AppServer {
             .await
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
-        let limited: Vec<_> = search_results.into_iter().take(max_results).collect();
-        let mut pages: Vec<FetchedPage> = Vec::new();
+        let limited: Vec<_> = search_results.into_iter().take(candidate_count).collect();
+        let mut candidates: Vec<FetchedPage> = Vec::new();
         if !limited.is_empty() {
             let urls: Vec<String> = limited.iter().map(|r| r.url.clone()).collect();
             let fetched = self.fetcher.fetch_batch_with_limit(&urls, None).await;
-            pages.extend(fetched.into_iter().filter_map(|r| r.ok()));
+            candidates.extend(fetched.into_iter().filter_map(|r| r.ok()));
         }
+        let pages = rank_pages_by_query_limited(&args.query, &candidates, max_results);
 
         let http = HttpFetcher::from_config(&self.config)
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;

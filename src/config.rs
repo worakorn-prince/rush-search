@@ -88,11 +88,27 @@ pub struct AdminConfig {
     pub bind: String,
 }
 
-/// OpenAlex settings for the `paper_graph` tool.
+/// Paper-graph settings for the `paper_graph` tool (OpenAlex primary,
+/// Crossref / Semantic Scholar fallbacks).
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaperConfig {
     /// Base URL of the OpenAlex API (env `RUSH_SEARCH_OPENALEX_BASE_URL`).
     pub openalex_base_url: String,
+    /// Base URL of the Crossref REST API (env `RUSH_SEARCH_CROSSREF_BASE_URL`).
+    pub crossref_base_url: String,
+    /// Base URL of the Semantic Scholar Graph API
+    /// (env `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL`).
+    pub semanticscholar_base_url: String,
+}
+
+impl Default for PaperConfig {
+    fn default() -> Self {
+        Self {
+            openalex_base_url: "https://api.openalex.org".to_string(),
+            crossref_base_url: "https://api.crossref.org".to_string(),
+            semanticscholar_base_url: "https://api.semanticscholar.org/graph/v1".to_string(),
+        }
+    }
 }
 
 /// Top-level application configuration.
@@ -160,9 +176,7 @@ impl Default for AppConfig {
                 model: "gpt-4o-mini".to_string(),
                 timeout_seconds: 60,
             },
-            paper: PaperConfig {
-                openalex_base_url: "https://api.openalex.org".to_string(),
-            },
+            paper: PaperConfig::default(),
             keystore: KeystoreConfig {
                 path: PathBuf::from(".rush-cache/keystore.json"),
             },
@@ -354,11 +368,23 @@ impl AppConfig {
             })?;
         }
 
-        // --- Paper / OpenAlex ---
+        // --- Paper / OpenAlex, Crossref, Semantic Scholar ---
         if let Some(v) = get("RUSH_SEARCH_OPENALEX_BASE_URL") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 config.paper.openalex_base_url = trimmed.to_string();
+            }
+        }
+        if let Some(v) = get("RUSH_SEARCH_CROSSREF_BASE_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.paper.crossref_base_url = trimmed.to_string();
+            }
+        }
+        if let Some(v) = get("RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.paper.semanticscholar_base_url = trimmed.to_string();
             }
         }
 
@@ -614,6 +640,54 @@ mod tests {
         let config =
             AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
         assert_eq!(config.paper.openalex_base_url, "https://api.openalex.org");
+        assert_eq!(config.paper.crossref_base_url, "https://api.crossref.org");
+        assert_eq!(
+            config.paper.semanticscholar_base_url,
+            "https://api.semanticscholar.org/graph/v1"
+        );
+    }
+
+    #[test]
+    fn test_paper_config_crossref_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_CROSSREF_BASE_URL", "http://127.0.0.1:9100")]).into_iter(),
+        )
+        .expect("crossref base url override should load");
+        assert_eq!(config.paper.crossref_base_url, "http://127.0.0.1:9100");
+        assert_eq!(config.paper.openalex_base_url, "https://api.openalex.org");
+    }
+
+    #[test]
+    fn test_paper_config_semanticscholar_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[(
+                "RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL",
+                "http://127.0.0.1:9200/graph/v1",
+            )])
+            .into_iter(),
+        )
+        .expect("semanticscholar base url override should load");
+        assert_eq!(
+            config.paper.semanticscholar_base_url,
+            "http://127.0.0.1:9200/graph/v1"
+        );
+    }
+
+    #[test]
+    fn test_paper_config_crossref_s2_empty_env_keeps_default() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[
+                ("RUSH_SEARCH_CROSSREF_BASE_URL", "  "),
+                ("RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL", ""),
+            ])
+            .into_iter(),
+        )
+        .expect("empty fallback base urls should keep defaults");
+        assert_eq!(config.paper.crossref_base_url, "https://api.crossref.org");
+        assert_eq!(
+            config.paper.semanticscholar_base_url,
+            "https://api.semanticscholar.org/graph/v1"
+        );
     }
 
     #[test]

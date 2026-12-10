@@ -69,6 +69,68 @@ pub fn build_prompt(query: &str, pages: &[FetchedPage]) -> String {
     parts.concat()
 }
 
+/// Weight of one query-token occurrence in a page title, relative to one
+/// occurrence in the page content.
+const TITLE_TOKEN_WEIGHT: usize = 10;
+
+/// Per-token cap for content occurrences so a very long page cannot drown
+/// out title matches by sheer repetition alone.
+const CONTENT_TOKEN_CAP: usize = 20;
+
+/// Relevance score of `page` for the tokenized `query_tokens`: title hits
+/// outweigh plain content hits. Tokenization uses
+/// [`crate::thai::word_tokens`] (the same segmentation as FTS indexing, so
+/// Thai queries match Thai pages). Empty title/content simply score 0.
+fn page_relevance_score(query_tokens: &[String], page: &FetchedPage) -> usize {
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let title_tokens = crate::thai::word_tokens(page.title.as_deref().unwrap_or(""));
+    let content_tokens = crate::thai::word_tokens(&page.content);
+    let mut score = 0usize;
+    for query_token in query_tokens {
+        let title_hits = title_tokens.iter().filter(|t| *t == query_token).count();
+        let content_hits = content_tokens
+            .iter()
+            .filter(|t| *t == query_token)
+            .count()
+            .min(CONTENT_TOKEN_CAP);
+        score += title_hits * TITLE_TOKEN_WEIGHT + content_hits;
+    }
+    score
+}
+
+/// Rank fetched `pages` by relevance to `query`, most relevant first.
+///
+/// Scoring: query tokens (tokenized with [`crate::thai::word_tokens`]) are
+/// matched against each page's title and content tokens; a title occurrence
+/// outweighs a content occurrence. Ties keep the original order (stable).
+/// Pure function — no network access — so it can be unit-tested directly.
+/// The caller truncates the ranked list to the desired length, and the
+/// resulting order defines the `[1]`, `[2]`, ... citation numbering.
+pub fn rank_pages_by_query(query: &str, pages: &[FetchedPage]) -> Vec<FetchedPage> {
+    let query_tokens = crate::thai::word_tokens(query);
+    let mut scored: Vec<(usize, FetchedPage)> = pages
+        .iter()
+        .map(|page| (page_relevance_score(&query_tokens, page), page.clone()))
+        .collect();
+    // `sort_by` on a slice is stable, so equal scores keep input order.
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, page)| page).collect()
+}
+
+/// Rank `pages` by relevance to `query` (see [`rank_pages_by_query`]) and
+/// keep only the top `limit` pages.
+pub fn rank_pages_by_query_limited(
+    query: &str,
+    pages: &[FetchedPage],
+    limit: usize,
+) -> Vec<FetchedPage> {
+    let mut ranked = rank_pages_by_query(query, pages);
+    ranked.truncate(limit);
+    ranked
+}
+
 /// Build the CLI command for a CLI-backed backend (None for Off / Api).
 /// Prompt is sent on stdin; no shell interpolation is used.
 pub fn build_cli_command(backend: &Backend) -> Option<(String, Vec<String>)> {
@@ -410,5 +472,131 @@ mod tests {
         assert!(out.contains("## แหล่งอ้างอิง\n"));
         assert!(out.contains("[1] Title A — https://example.com/a"));
         assert!(out.contains("[2] https://example.com/b — https://example.com/b"));
+    }
+
+    fn ranked_page(url: &str, title: Option<&str>, content: &str) -> FetchedPage {
+        FetchedPage::new(
+            url.to_string(),
+            content.to_string(),
+            "text/html".to_string(),
+            title.map(|t| t.to_string()),
+        )
+    }
+
+    #[test]
+    fn test_rank_pages_most_relevant_first_from_tail() {
+        let pages = vec![
+            ranked_page(
+                "https://example.com/cooking",
+                Some("Cooking recipes"),
+                "pasta tomato recipes for dinner tonight",
+            ),
+            ranked_page(
+                "https://example.com/mid",
+                Some("Rust intro"),
+                "rust is a language",
+            ),
+            ranked_page(
+                "https://example.com/best",
+                Some("Rust programming language guide"),
+                "rust programming language rust programming language",
+            ),
+        ];
+        let ranked = rank_pages_by_query("rust programming language", &pages);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].url, "https://example.com/best");
+        assert_eq!(ranked[1].url, "https://example.com/mid");
+        assert_eq!(ranked[2].url, "https://example.com/cooking");
+    }
+
+    #[test]
+    fn test_rank_pages_title_match_outweighs_content() {
+        let pages = vec![
+            ranked_page(
+                "https://example.com/content-only",
+                Some("Unrelated notes"),
+                "rust rust rust rust rust",
+            ),
+            ranked_page(
+                "https://example.com/title-match",
+                Some("Rust"),
+                "short body",
+            ),
+        ];
+        let ranked = rank_pages_by_query("rust", &pages);
+        assert_eq!(ranked[0].url, "https://example.com/title-match");
+    }
+
+    #[test]
+    fn test_rank_pages_thai_tone_query_matches() {
+        let pages = vec![
+            ranked_page(
+                "https://example.com/cooking-th",
+                Some("สูตรอาหาร"),
+                "วิธีทำpad thai ให้อร่อยและเผ็ด",
+            ),
+            ranked_page(
+                "https://example.com/install-th",
+                Some("คู่มือการใช้งาน"),
+                "วิธีติดตั้งโปรแกรมสำหรับผู้เริ่มต้น ดาวน์โหลดแล้วติดตั้งโปรแกรมให้เสร็จ",
+            ),
+        ];
+        let ranked = rank_pages_by_query("วิธีติดตั้งโปรแกรม", &pages);
+        assert_eq!(ranked[0].url, "https://example.com/install-th");
+        assert_eq!(ranked[1].url, "https://example.com/cooking-th");
+    }
+
+    #[test]
+    fn test_rank_pages_empty_content_does_not_panic() {
+        let pages = vec![
+            ranked_page("https://example.com/empty", None, ""),
+            ranked_page(
+                "https://example.com/relevant",
+                Some("Rust"),
+                "rust rust rust",
+            ),
+            ranked_page("https://example.com/blank-title", Some(""), ""),
+        ];
+        let ranked = rank_pages_by_query("rust", &pages);
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].url, "https://example.com/relevant");
+        // Zero-score pages keep their relative input order at the tail.
+        assert_eq!(ranked[1].url, "https://example.com/empty");
+        assert_eq!(ranked[2].url, "https://example.com/blank-title");
+    }
+
+    #[test]
+    fn test_rank_pages_limited_truncates_after_ranking() {
+        let pages = vec![
+            ranked_page(
+                "https://example.com/cooking",
+                Some("Cooking"),
+                "pasta recipes",
+            ),
+            ranked_page(
+                "https://example.com/best",
+                Some("Rust programming language"),
+                "rust programming language",
+            ),
+            ranked_page("https://example.com/mid", Some("Notes"), "rust programming"),
+        ];
+        let ranked = rank_pages_by_query_limited("rust programming language", &pages, 2);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].url, "https://example.com/best");
+        assert_eq!(ranked[1].url, "https://example.com/mid");
+    }
+
+    #[test]
+    fn test_rank_pages_ties_keep_original_order() {
+        let pages = vec![
+            ranked_page("https://example.com/a", Some("One"), "nothing here"),
+            ranked_page("https://example.com/b", Some("Two"), "nothing here either"),
+        ];
+        let ranked = rank_pages_by_query("rust", &pages);
+        assert_eq!(ranked[0].url, "https://example.com/a");
+        assert_eq!(ranked[1].url, "https://example.com/b");
+        // Empty query tokenizes to nothing: order is preserved, no panic.
+        let ranked = rank_pages_by_query("!!!", &pages);
+        assert_eq!(ranked[0].url, "https://example.com/a");
     }
 }

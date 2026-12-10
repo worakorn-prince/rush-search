@@ -1,0 +1,50 @@
+{
+  "paperId": "s2root123",
+  "title": "Crossref Fallback Study",
+  "references": [
+    {
+      "paperId": "ref111",
+      "title": "Semantic Reference One",
+      "url": "https://www.semanticscholar.org/paper/ref111",
+      "year": 2020,
+      "authors": [
+        {
+          "name": "Ref Author One"
+        }
+      ],
+      "externalIds": {
+        "DOI": "10.5555/ref.1"
+      }
+    },
+    {
+      "paperId": "ref222",
+      "title": "Semantic Reference Two",
+      "url": "https://www.semanticscholar.org/paper/ref222",
+      "year": 2018,
+      "authors": [
+        {
+          "name": "Ref Author Two"
+        }
+      ],
+      "externalIds": {
+        "DOI": "10.5555/ref.2"
+      }
+    }
+  ],
+  "citations": [
+    {
+      "paperId": "cite111",
+      "title": "Semantic Citation One",
+      "url": "https://www.semanticscholar.org/paper/cite111",
+      "year": 2022,
+      "authors": [
+        {
+          "name": "Cite Author One"
+        }
+      ],
+      "externalIds": {
+        "DOI": "10.5555/cite.1"
+      }
+    }
+  ]
+}
