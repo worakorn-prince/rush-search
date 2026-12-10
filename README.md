@@ -59,6 +59,52 @@ Or configure the environment once per shell:
 cargo build --release
 ```
 
+### ติดตั้งแบบกดครั้งเดียว (ทุกโปรเจกต์) — One-click install
+
+Run the one-click installer once and `rush-search` is registered as a global
+OpenCode MCP server, so it is available from every project without editing any
+config file by hand:
+
+- **Windows**: double-click `bootstrap.bat` in the repo root (or run
+  `.\bootstrap.bat` in PowerShell).
+- **macOS/Linux**: run `./bootstrap.sh` from the repo root (`chmod +x bootstrap.sh`
+  once if needed).
+- Equivalent direct commands: `python scripts\bootstrap.py` (Windows) /
+  `python3 scripts/bootstrap.py` (macOS/Linux). Add `--check` to only report the
+  current status without changing anything.
+
+Prerequisites:
+
+- **Python 3** (`python` or, on Windows, the `py -3` launcher; `python3` on
+  macOS/Linux).
+- **OpenCode CLI** (`opencode` on `PATH`; see https://opencode.ai/docs/).
+- **Rust toolchain** only for the first build, if `target\release\rush-search.exe`
+  (or `target/release/rush-search` on macOS/Linux) does not exist yet.
+
+What the installer does:
+
+- Builds the release binary if it is missing (`scripts\cargo.cmd build --release`
+  on Windows when that wrapper exists, otherwise `cargo build --release`).
+- Creates `.rush-cache\` (cache + keystore) and `downloads\` in this repo if they
+  do not exist yet.
+- Registers `rush-search` once as a **global** MCP server via
+  `opencode mcp add rush-search --global`, with absolute paths for
+  `RUSH_SEARCH_CACHE_DIR`, `RUSH_SEARCH_DOWNLOAD_DIR`,
+  `RUSH_SEARCH_DOC_SANDBOX_DIR`, `RUSH_SEARCH_KEYSTORE_PATH` and
+  `RUSH_SEARCH_LOG_LEVEL=warn`. It deliberately does **not** set
+  `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` (the default `false` is safer).
+- Patches the global OpenCode config (`~/.config/opencode/opencode.jsonc`,
+  created if missing) so the `rush-search` block has `"cwd": "<this repo>"`,
+  `"pool": true` and `"protocol": "legacy"`. The previous file is backed up to
+  `opencode.jsonc.bak-bootstrap` first (an existing backup is never overwritten),
+  and all other config values (model, skills, other MCP servers) are preserved.
+- Is idempotent: running it again does not create duplicate servers or fields.
+
+To remove the one-click install, delete the `rush-search` entry from
+`~/.config/opencode/opencode.jsonc` (the entry under `mcp.servers` on this
+machine's config format), restart OpenCode, and optionally delete this repo's
+`.rush-cache\` and `downloads\` folders.
+
 ### Run the server (stdio transport)
 
 ```powershell
