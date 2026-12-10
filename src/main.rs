@@ -1,10 +1,14 @@
 //! Binary entry point for `rush-search`.
 //! Loads configuration, initialises tracing (stderr only), serves stdio.
+//! Optionally serves a loopback-only admin HTTP page.
 
 use clap::Parser;
+use rush_search::admin::{parse_admin_bind, start_admin};
+use rush_search::cache::Cache;
 use rush_search::config::{AppConfig, resolve_log_level};
 use rush_search::serve_stdio;
 use std::io;
+use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Parser, Debug)]
@@ -45,6 +49,34 @@ async fn main() {
         .init();
 
     tracing::info!("rush-search starting (version {})", rush_search::VERSION);
+
+    // --- Admin HTTP page (loopback-only, disabled by default) ---
+    if config.admin.enabled {
+        match parse_admin_bind(&config.admin.bind) {
+            Ok(bind) => match Cache::new(&config) {
+                Ok(cache) => {
+                    let cache = Arc::new(cache);
+                    match start_admin(config.clone(), cache, bind).await {
+                        Ok((addr, _handle)) => {
+                            tracing::warn!(
+                                "admin listening on http://{} (loopback-only, no auth)",
+                                addr
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "admin server failed to start, skipping");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "admin cache failed to open, skipping admin");
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "invalid admin bind, skipping admin");
+            }
+        }
+    }
 
     if let Err(e) = serve_stdio(config).await {
         tracing::error!("rush-search server error: {e}");

@@ -31,6 +31,7 @@ content of pages, and caches results locally.
 - **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
   eviction.
 - **stdio MCP transport**: JSON-RPC over stdin/stdout; logs go to stderr only.
+- **Admin page** (loopback-only, disabled by default): status/config HTTP page on `127.0.0.1:7878`.
 
 ## Quick start
 
@@ -266,6 +267,35 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_BROWSER_ENABLED` | `false` | When `true`, enables the browser fallback renderer for pages needing JavaScript. Requires Chromium/Chrome/Edge on the host. |
 | `RUSH_SEARCH_CHROMIUM_PATH` | *(unset)* | Path to the Chromium/Chrome/Edge executable. When unset, the server searches `PATH` and standard install locations. |
 | `RUSH_SEARCH_AGENT_BACKEND` | `off` | Reserved for an optional summarization backend. |
+| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication; accepts loopback addresses only. |
+| `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
+
+## Admin page
+
+The admin page is a small, loopback-only HTTP interface for checking server
+status and viewing (redacted) configuration. It is **disabled by default** and
+has **no authentication** — it only accepts loopback addresses so it cannot be
+reached from the network without a proxy in front of it.
+
+### Enable
+
+```powershell
+$env:RUSH_SEARCH_ADMIN_ENABLED="true"
+.\scripts\cargo.cmd run --release
+```
+
+Then open `http://127.0.0.1:7878` in a browser.
+
+### Endpoints
+
+| Path | Method | Description |
+|------|--------|-------------|
+| `/` | GET | HTML dashboard with version, uptime, cache stats, and engine list. |
+| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, engine names. |
+| `/api/config` | GET | JSON: redacted configuration (no secrets/tokens/keys). |
+| `/healthz` | GET | Plain text `ok` with HTTP 200. |
+
+All responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. No CORS headers are set.
 
 ## Architecture overview
 

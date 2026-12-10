@@ -77,6 +77,13 @@ pub struct AgentConfig {
     pub agent_backend: String,
 }
 
+/// Admin page settings (loopback-only HTTP status/config).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminConfig {
+    pub enabled: bool,
+    pub bind: String,
+}
+
 /// OpenAlex settings for the `paper_graph` tool.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaperConfig {
@@ -97,6 +104,7 @@ pub struct AppConfig {
     pub agent: AgentConfig,
     pub paper: PaperConfig,
     pub keystore: KeystoreConfig,
+    pub admin: AdminConfig,
 }
 
 impl Default for AppConfig {
@@ -149,6 +157,10 @@ impl Default for AppConfig {
             },
             keystore: KeystoreConfig {
                 path: PathBuf::from(".rush-cache/keystore.json"),
+            },
+            admin: AdminConfig {
+                enabled: false,
+                bind: "127.0.0.1:7878".to_string(),
             },
         }
     }
@@ -332,6 +344,19 @@ impl AppConfig {
             config.cache.prewarm_enabled = v
                 .parse()
                 .map_err(|e| AppError::ConfigError(format!("invalid RUSH_SEARCH_PREWARM: {e}")))?;
+        }
+
+        // --- Admin ---
+        if let Some(v) = get("RUSH_SEARCH_ADMIN_ENABLED") {
+            config.admin.enabled = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_ADMIN_ENABLED: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_ADMIN_BIND") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.admin.bind = trimmed.to_string();
+            }
         }
 
         tracing::debug!(config = ?config, "loaded app configuration");
@@ -657,6 +682,42 @@ mod tests {
         match result.err().unwrap() {
             AppError::ConfigError(msg) => {
                 assert!(msg.contains("RUSH_SEARCH_PREWARM"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_admin_config_default() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert!(!config.admin.enabled);
+        assert_eq!(config.admin.bind, "127.0.0.1:7878");
+    }
+
+    #[test]
+    fn test_admin_config_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[
+                ("RUSH_SEARCH_ADMIN_ENABLED", "true"),
+                ("RUSH_SEARCH_ADMIN_BIND", "127.0.0.1:9999"),
+            ])
+            .into_iter(),
+        )
+        .expect("admin env override should load");
+        assert!(config.admin.enabled);
+        assert_eq!(config.admin.bind, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn test_admin_bind_invalid_bool_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_ADMIN_ENABLED", "not-a-bool")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_ADMIN_ENABLED"));
             }
             other => panic!("expected ConfigError, got {other:?}"),
         }

@@ -1,6 +1,7 @@
 //! rush-search — Search MCP Server (Rust).
 //! See `docs/architecture.md` for the design.
 
+pub mod admin;
 pub mod aggregator;
 pub mod browser;
 pub mod cache;
