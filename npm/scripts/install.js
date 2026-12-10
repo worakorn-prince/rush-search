@@ -55,7 +55,13 @@ function download(url, dest, redirectsLeft) {
 
 async function main() {
   const pkg = require(path.join(__dirname, "..", "package.json"));
-  const version = pkg.version || "0.1.0";
+  const version = pkg.version;
+  if (!version) {
+    warnAlternatives(
+      "package.json does not declare a version, so the release download URL cannot be built."
+    );
+    return;
+  }
   const key = `${process.platform}-${process.arch}`;
   const target = ASSETS[key];
 

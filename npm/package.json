@@ -1,6 +1,6 @@
 {
   "name": "rush-search",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keyless multi-engine search, fetch and document reading MCP server (npm wrapper for the prebuilt rush-search binary)",
   "license": "MIT",
   "repository": {
