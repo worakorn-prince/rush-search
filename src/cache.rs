@@ -8,6 +8,7 @@ use crate::config::AppConfig;
 use crate::engines::base::SearchResult;
 use crate::error::AppError;
 use crate::fetcher::FetchedPage;
+use crate::thai::{has_thai, loose_form, segment_for_index, word_tokens};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -84,9 +85,89 @@ impl Cache {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Indexed forms of a page's text: the Thai-segmented content and title
+    /// plus the tone-tolerant (loose) content form, all lowercased for the
+    /// ASCII FTS tokenizer (which only folds ASCII case itself). The page's
+    /// original `content`/`title` columns are never derived from these.
+    fn fts_index_columns(content: &str, title: Option<&str>) -> (String, String, String) {
+        let content_seg = segment_for_index(content).to_lowercase();
+        let title_seg = segment_for_index(title.unwrap_or("")).to_lowercase();
+        let loose = segment_for_index(&loose_form(content));
+        (content_seg, title_seg, loose)
+    }
+
+    /// Add the segmented/loose columns to a pre-existing `pages` table that
+    /// predates them. Existing rows and their original content are untouched.
+    fn ensure_segment_columns(conn: &Connection) -> Result<(), AppError> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('pages')")
+            .map_err(|e| AppError::ConfigError(format!("failed to inspect pages columns: {e}")))?;
+        let mut names: Vec<String> = Vec::new();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| AppError::ConfigError(format!("failed to read pages columns: {e}")))?;
+        for row in rows {
+            names.push(row.map_err(|e| {
+                AppError::ConfigError(format!("failed to read pages columns: {e}"))
+            })?);
+        }
+        drop(stmt);
+
+        for column in ["content_seg", "title_seg", "loose"] {
+            if !names.iter().any(|name| name == column) {
+                conn.execute(&format!("ALTER TABLE pages ADD COLUMN {column} TEXT"), [])
+                    .map_err(|e| {
+                        AppError::ConfigError(format!("failed to add {column} column: {e}"))
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill the segmented/loose columns for rows written before they existed
+    /// (or by direct SQL writes that bypassed `put_page`). Runs before the
+    /// FTS triggers are recreated, so these updates do not fire them; the
+    /// rebuild heal step in `init_schema` re-indexes from the filled columns.
+    fn backfill_segmented_columns(conn: &Connection) -> Result<(), AppError> {
+        let pending: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, content, title FROM pages
+                     WHERE content_seg IS NULL OR title_seg IS NULL OR loose IS NULL",
+                )
+                .map_err(|e| {
+                    AppError::ConfigError(format!("failed to prepare backfill query: {e}"))
+                })?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| AppError::ConfigError(format!("failed to run backfill query: {e}")))?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row.map_err(|e| {
+                    AppError::ConfigError(format!("failed to read backfill row: {e}"))
+                })?);
+            }
+            collected
+        };
+
+        for (rowid, content, title) in pending {
+            let (content_seg, title_seg, loose) =
+                Self::fts_index_columns(&content, title.as_deref());
+            conn.execute(
+                "UPDATE pages SET content_seg = ?1, title_seg = ?2, loose = ?3
+                 WHERE rowid = ?4",
+                params![content_seg, title_seg, loose, rowid],
+            )
+            .map_err(|e| AppError::ConfigError(format!("failed to backfill page {rowid}: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Initialize database schema.
     fn init_schema(conn: &Connection) -> Result<(), AppError> {
-        // Pages table: stores fetched page content
+        // Pages table: stores fetched page content. The original content is
+        // kept verbatim; `content_seg`/`title_seg` hold the Thai-segmented
+        // text actually indexed by FTS and `loose` its tone-tolerant form.
         conn.execute(
             "CREATE TABLE IF NOT EXISTS pages (
                 url TEXT PRIMARY KEY,
@@ -95,30 +176,76 @@ impl Cache {
                 content_type TEXT NOT NULL,
                 title TEXT,
                 fetched_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
+                expires_at INTEGER NOT NULL,
+                content_seg TEXT,
+                title_seg TEXT,
+                loose TEXT
             )",
             [],
         )
         .map_err(|e| AppError::ConfigError(format!("failed to create pages table: {e}")))?;
 
-        // FTS5 virtual table for full-text search on page content
+        // Older databases lack the segmented/loose columns; add them in place
+        // (existing rows keep their original content untouched).
+        Self::ensure_segment_columns(conn)?;
+
+        // FTS5 virtual table over the segmented columns of `pages`
+        // (external content, so `rebuild` re-reads them). The ASCII tokenizer
+        // keeps Thai combining marks attached to their tokens; the default
+        // unicode61 tokenizer strips tone marks as diacritics, which would
+        // make strict and loose matching indistinguishable.
+        //
+        // Migration: a legacy `pages_fts` (created without `content_seg`)
+        // is dropped and recreated; the page rows themselves are kept and
+        // backfilled below before the index is rebuilt.
+        let fts_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pages_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::ConfigError(format!("failed to inspect pages_fts: {e}")))?;
+        let legacy_fts = fts_sql
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("content_seg"));
+
+        // Triggers are dropped unconditionally so the bodies below always
+        // match the current FTS columns, then recreated after backfilling.
+        for trigger in ["pages_ai", "pages_ad", "pages_au"] {
+            conn.execute(&format!("DROP TRIGGER IF EXISTS {trigger}"), [])
+                .map_err(|e| {
+                    AppError::ConfigError(format!("failed to drop trigger {trigger}: {e}"))
+                })?;
+        }
+        if legacy_fts {
+            conn.execute("DROP TABLE IF EXISTS pages_fts", [])
+                .map_err(|e| AppError::ConfigError(format!("failed to drop legacy FTS: {e}")))?;
+        }
+
         conn.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
                 url UNINDEXED,
-                content,
-                title,
+                content_seg,
+                title_seg,
+                loose,
                 content = 'pages',
-                content_rowid = 'rowid'
+                content_rowid = 'rowid',
+                tokenize = 'ascii'
             )",
             [],
         )
         .map_err(|e| AppError::ConfigError(format!("failed to create pages_fts table: {e}")))?;
 
-        // Triggers to keep FTS5 in sync with pages table
+        // Fill segmented/loose values for rows from older databases while no
+        // triggers exist, then recreate the sync triggers.
+        Self::backfill_segmented_columns(conn)?;
+
+        // Triggers to keep FTS5 in sync with the segmented pages columns
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
-                INSERT INTO pages_fts (rowid, url, content, title)
-                VALUES (new.rowid, new.url, new.content, new.title);
+                INSERT INTO pages_fts (rowid, url, content_seg, title_seg, loose)
+                VALUES (new.rowid, new.url, new.content_seg, new.title_seg, new.loose);
             END",
             [],
         )
@@ -126,8 +253,8 @@ impl Cache {
 
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
-                INSERT INTO pages_fts (pages_fts, rowid, url, content, title)
-                VALUES ('delete', old.rowid, old.url, old.content, old.title);
+                INSERT INTO pages_fts (pages_fts, rowid, url, content_seg, title_seg, loose)
+                VALUES ('delete', old.rowid, old.url, old.content_seg, old.title_seg, old.loose);
             END",
             [],
         )
@@ -135,10 +262,10 @@ impl Cache {
 
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS pages_au AFTER UPDATE ON pages BEGIN
-                INSERT INTO pages_fts (pages_fts, rowid, url, content, title)
-                VALUES ('delete', old.rowid, old.url, old.content, old.title);
-                INSERT INTO pages_fts (rowid, url, content, title)
-                VALUES (new.rowid, new.url, new.content, new.title);
+                INSERT INTO pages_fts (pages_fts, rowid, url, content_seg, title_seg, loose)
+                VALUES ('delete', old.rowid, old.url, old.content_seg, old.title_seg, old.loose);
+                INSERT INTO pages_fts (rowid, url, content_seg, title_seg, loose)
+                VALUES (new.rowid, new.url, new.content_seg, new.title_seg, new.loose);
             END",
             [],
         )
@@ -258,19 +385,24 @@ impl Cache {
         let ttl = self.config.cache.cache_ttl_seconds as i64;
         let expires_at = now + ttl;
         let content_hash = Self::hash_content(&page.content);
+        let (content_seg, title_seg, loose) =
+            Self::fts_index_columns(&page.content, page.title.as_deref());
 
         {
             let conn = self.lock_conn();
             conn.execute(
-                "INSERT INTO pages (url, content_hash, content, content_type, title, fetched_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO pages (url, content_hash, content, content_type, title, fetched_at, expires_at, content_seg, title_seg, loose)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(url) DO UPDATE SET
                      content_hash = excluded.content_hash,
                      content = excluded.content,
                      content_type = excluded.content_type,
                      title = excluded.title,
                      fetched_at = excluded.fetched_at,
-                     expires_at = excluded.expires_at",
+                     expires_at = excluded.expires_at,
+                     content_seg = excluded.content_seg,
+                     title_seg = excluded.title_seg,
+                     loose = excluded.loose",
                 params![
                     page.url,
                     content_hash,
@@ -278,7 +410,10 @@ impl Cache {
                     page.content_type,
                     page.title,
                     now,
-                    expires_at
+                    expires_at,
+                    content_seg,
+                    title_seg,
+                    loose
                 ],
             )
             .map_err(|e| AppError::ConfigError(format!("upsert page failed: {e}")))?;
@@ -352,45 +487,87 @@ impl Cache {
         Ok(())
     }
 
-    /// Sanitize free-form user text into a safe FTS5 MATCH expression.
+    /// Build a safe FTS5 MATCH expression from free-form user text.
     ///
-    /// Splits on whitespace, drops FTS5 operators/punctuation, and wraps every
-    /// remaining token in double quotes so phrase/token semantics stay intact.
-    /// Returns an empty string when no usable token remains.
-    fn sanitize_fts_query(text: &str) -> String {
-        let mut tokens: Vec<String> = Vec::new();
-        for raw in text.split_whitespace() {
-            let cleaned: String = raw
-                .chars()
-                .filter(|c| !matches!(c, '"' | '(' | ')' | '*' | ':' | '^'))
-                .collect();
-            if cleaned.is_empty() {
-                continue;
+    /// Each whitespace chunk becomes one quoted phrase joined by spaces (AND
+    /// semantics). A chunk containing Thai is first segmented with
+    /// [`word_tokens`] and its words form an ordered phrase (`"ติดตัง โปรแกรม"`
+    /// style); a plain chunk keeps the original sanitize behaviour (drop
+    /// FTS5 operator characters, lowercase) and is quoted as-is. When
+    /// `loose` is set, Thai chunks are tone-stripped with [`loose_form`]
+    /// *before* segmentation, mirroring how the loose index column is built,
+    /// so a wrong tone mark cannot change the token boundaries. Returns an
+    /// empty string when no usable token remains.
+    fn build_fts_match(text: &str, loose: bool) -> String {
+        let mut phrases: Vec<String> = Vec::new();
+        for chunk in text.split_whitespace() {
+            if has_thai(chunk) {
+                let source = if loose {
+                    loose_form(chunk)
+                } else {
+                    chunk.to_string()
+                };
+                let tokens: Vec<String> = word_tokens(&source)
+                    .into_iter()
+                    .map(|token| {
+                        token
+                            .chars()
+                            .filter(|c| !matches!(c, '"' | '(' | ')' | '*' | ':' | '^'))
+                            .collect::<String>()
+                    })
+                    .filter(|token| !token.is_empty())
+                    .collect();
+                if tokens.is_empty() {
+                    continue;
+                }
+                phrases.push(format!("\"{}\"", tokens.join(" ")));
+            } else {
+                let cleaned: String = chunk
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '(' | ')' | '*' | ':' | '^'))
+                    .collect();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                phrases.push(format!("\"{cleaned}\""));
             }
-            tokens.push(format!("\"{cleaned}\""));
         }
-        tokens.join(" ")
+        phrases.join(" ")
     }
 
-    /// Search cached pages using FTS5.
-    pub fn search_pages_fts(&self, text: &str, limit: usize) -> Result<Vec<CachedPage>, AppError> {
-        let match_expr = Self::sanitize_fts_query(text);
-        if match_expr.is_empty() {
-            return Ok(Vec::new());
+    /// Strict (as-typed) MATCH expression for `text`.
+    fn sanitize_fts_query(text: &str) -> String {
+        Self::build_fts_match(text, false)
+    }
+
+    /// Run one FTS5 MATCH query against an indexed column and return the
+    /// matching unexpired pages (original stored content). `column` is an
+    /// internal constant only — `"content_seg"` for strict matching or
+    /// `"loose"` for the tone-tolerant rescue — never user input.
+    fn run_fts_query(
+        conn: &Connection,
+        column: &str,
+        match_expr: &str,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<CachedPage>, AppError> {
+        if !matches!(column, "content_seg" | "loose") {
+            return Err(AppError::ConfigError(format!(
+                "unknown FTS column: {column}"
+            )));
         }
-
-        let conn = self.lock_conn();
-        let now = Self::now();
-
-        // Use FTS5 MATCH for full-text search
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT p.url, p.content_hash, p.content, p.content_type, p.title, p.fetched_at, p.expires_at
              FROM pages p
              JOIN pages_fts f ON p.rowid = f.rowid
-             WHERE f.content MATCH ?1 AND p.expires_at > ?2
+             WHERE f.{column} MATCH ?1 AND p.expires_at > ?2
              ORDER BY rank
              LIMIT ?3"
-        ).map_err(|e| AppError::ConfigError(format!("prepare failed: {e}")))?;
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| AppError::ConfigError(format!("prepare failed: {e}")))?;
 
         let rows = stmt
             .query_map(params![match_expr, now, limit as i64], |row| {
@@ -410,8 +587,37 @@ impl Cache {
         for row in rows {
             results.push(row.map_err(|e| AppError::ConfigError(format!("row error: {e}")))?);
         }
-
         Ok(results)
+    }
+
+    /// Search cached pages using FTS5.
+    ///
+    /// Thai query chunks are segmented into ordered FTS5 phrases matched
+    /// against the segmented index; English chunks keep the original
+    /// sanitize-and-quote behaviour. When the strict search finds nothing
+    /// for a Thai query, one tone-tolerant rescue search runs against the
+    /// loose index column (query tone-stripped before segmentation, mirroring
+    /// the indexed loose form). Returned pages always carry the original
+    /// stored content, never the indexed segmented text.
+    pub fn search_pages_fts(&self, text: &str, limit: usize) -> Result<Vec<CachedPage>, AppError> {
+        let match_expr = Self::sanitize_fts_query(text);
+        if match_expr.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn();
+        let now = Self::now();
+
+        let results = Self::run_fts_query(&conn, "content_seg", &match_expr, now, limit)?;
+        if !results.is_empty() || !has_thai(text) {
+            return Ok(results);
+        }
+
+        let loose_expr = Self::build_fts_match(text, true);
+        if loose_expr.is_empty() {
+            return Ok(results);
+        }
+        Self::run_fts_query(&conn, "loose", &loose_expr, now, limit)
     }
 
     /// Remove expired entries from both tables.
@@ -750,6 +956,247 @@ mod tests {
         let results = cache.search_pages_fts("Rust", 10).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].url, "https://example.com/1");
+    }
+
+    #[test]
+    fn test_cache_fts_thai_unspaced_page_found_by_segmented_query() {
+        let (config, _temp) = test_config();
+        let cache = Cache::new(&config).unwrap();
+
+        let content = "ติดตั้งโปรแกรมภาษาไทยสมัยใหม่";
+        cache
+            .put_page(&make_fetched_page("https://example.com/thai", content))
+            .unwrap();
+
+        // The indexed column holds the segmented text, the stored page keeps
+        // the original unspaced content.
+        {
+            let conn = cache.lock_conn();
+            let stored_seg: String = conn
+                .query_row(
+                    "SELECT content_seg FROM pages WHERE url = ?1",
+                    params!["https://example.com/thai"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                stored_seg.contains("ติดตั้ง โปรแกรม"),
+                "content_seg: {stored_seg:?}"
+            );
+        }
+        assert_eq!(
+            cache
+                .get_page("https://example.com/thai")
+                .unwrap()
+                .unwrap()
+                .content,
+            content
+        );
+
+        // Unspaced query chunk is segmented into an ordered phrase.
+        let results = cache.search_pages_fts("ติดตั้งโปรแกรม", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/thai");
+        assert_eq!(results[0].content, content);
+
+        // Spaced word query and a single segmented word also match.
+        let results = cache.search_pages_fts("ติดตั้ง โปรแกรม", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        let results = cache.search_pages_fts("โปรแกรม", 10).unwrap();
+        assert_eq!(results.len(), 1);
+
+        // English content still searches exactly as before.
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/eng",
+                "rust programming language",
+            ))
+            .unwrap();
+        let results = cache.search_pages_fts("programming", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/eng");
+    }
+
+    #[test]
+    fn test_cache_fts_loose_tone_rescue_finds_wrong_tone_query() {
+        let (config, _temp) = test_config();
+        let cache = Cache::new(&config).unwrap();
+
+        let content = "ติดตั้งโปรแกรม";
+        cache
+            .put_page(&make_fetched_page("https://example.com/tone", content))
+            .unwrap();
+
+        // Strict index: the tone-less form must not match.
+        {
+            let conn = cache.lock_conn();
+            let strict: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pages_fts WHERE content_seg MATCH '\"ติดตัง\"'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(strict, 0, "strict column must not match wrong tone");
+            let loose: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pages_fts WHERE loose MATCH '\"ติดตัง\"'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(loose, 1, "loose column must match the tone-less form");
+        }
+
+        // Correct tone matches strictly.
+        let results = cache.search_pages_fts("ติดตั้งโปรแกรม", 10).unwrap();
+        assert_eq!(results.len(), 1);
+
+        // Wrong tone (่ instead of ้ plus an extra tone mark) misses strictly
+        // but the loose rescue finds the page with its original content.
+        let results = cache.search_pages_fts("ติ่ดตั้งโปรแกรม", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].content, content);
+
+        // A completely tone-less query rescues the same way.
+        let results = cache.search_pages_fts("ติดตัง", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].content, content);
+    }
+
+    #[test]
+    fn test_cache_fts_thai_replace_drops_stale_entries() {
+        let (config, _temp) = test_config();
+        let cache = Cache::new(&config).unwrap();
+        let url = "https://example.com/replaced-thai";
+
+        cache
+            .put_page(&make_fetched_page(url, "ติดตั้งโปรแกรม"))
+            .unwrap();
+        assert_eq!(cache.search_pages_fts("ติดตั้ง", 10).unwrap().len(), 1);
+
+        cache
+            .put_page(&make_fetched_page(url, "replacement english content"))
+            .unwrap();
+        assert!(
+            cache.search_pages_fts("ติดตั้ง", 10).unwrap().is_empty(),
+            "stale strict Thai entry must be gone"
+        );
+        assert!(
+            cache.search_pages_fts("ติดตัง", 10).unwrap().is_empty(),
+            "stale loose Thai entry must be gone"
+        );
+
+        let results = cache.search_pages_fts("replacement", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].content, "replacement english content");
+    }
+
+    #[test]
+    fn test_cache_migrates_legacy_fts_schema_without_losing_pages() {
+        let (config, _temp) = test_config();
+        let db_path = config.cache.cache_dir.join("cache.db");
+        let far_future = 4_102_444_800_i64; // 2100-01-01
+
+        // Build a legacy database exactly like older versions did: raw
+        // content/title columns, default tokenizer, no segmented columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pages (
+                    url TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    title TEXT,
+                    fetched_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE VIRTUAL TABLE pages_fts USING fts5(
+                    url UNINDEXED,
+                    content,
+                    title,
+                    content = 'pages',
+                    content_rowid = 'rowid'
+                );
+                CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN
+                    INSERT INTO pages_fts (rowid, url, content, title)
+                    VALUES (new.rowid, new.url, new.content, new.title);
+                END;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pages (url, content_hash, content, content_type, title, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "https://example.com/legacy-thai",
+                    "hash-thai",
+                    "ติดตั้งโปรแกรมภาษาไทย",
+                    "text/html",
+                    "หน้าไทย",
+                    1,
+                    far_future
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pages (url, content_hash, content, content_type, title, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "https://example.com/legacy-eng",
+                    "hash-eng",
+                    "legacy english content",
+                    "text/html",
+                    "Legacy",
+                    1,
+                    far_future
+                ],
+            )
+            .unwrap();
+        }
+
+        // First open migrates the schema in place.
+        {
+            let cache = Cache::new(&config).unwrap();
+
+            let thai = cache.search_pages_fts("ติดตั้งโปรแกรม", 10).unwrap();
+            assert_eq!(thai.len(), 1);
+            assert_eq!(thai[0].content, "ติดตั้งโปรแกรมภาษาไทย");
+
+            let english = cache.search_pages_fts("legacy", 10).unwrap();
+            assert_eq!(english.len(), 1);
+            assert_eq!(english[0].content, "legacy english content");
+
+            let page = cache
+                .get_page("https://example.com/legacy-thai")
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.content, "ติดตั้งโปรแกรมภาษาไทย");
+            assert_eq!(page.title.as_deref(), Some("หน้าไทย"));
+
+            let conn = cache.lock_conn();
+            let fts_sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pages_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                fts_sql.contains("content_seg"),
+                "migrated FTS sql: {fts_sql}"
+            );
+            assert!(fts_sql.contains("ascii"), "migrated FTS sql: {fts_sql}");
+        }
+
+        // Migration is idempotent: reopening keeps both pages searchable.
+        {
+            let cache = Cache::new(&config).unwrap();
+            assert_eq!(cache.search_pages_fts("ติดตั้งโปรแกรม", 10).unwrap().len(), 1);
+            assert_eq!(cache.search_pages_fts("legacy", 10).unwrap().len(), 1);
+            let stats = cache.stats().unwrap();
+            assert_eq!(stats.page_count, 2);
+        }
     }
 
     #[test]

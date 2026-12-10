@@ -29,6 +29,7 @@ pub mod research;
 pub mod server;
 pub mod sessions;
 pub mod structured;
+pub mod thai;
 pub mod url_safety;
 
 pub use agent::{Backend, format_answer, parse_backend, summarize};
@@ -65,6 +66,7 @@ pub use research::{ResearchItem, ResearchOptions, format_research, research};
 pub use server::{AppServer, serve_stdio};
 pub use sessions::Session;
 pub use structured::{MicrodataItem, StructuredData, extract_structured, format_structured};
+pub use thai::{has_thai, loose_form, normalize_thai_input, segment_for_index, word_tokens};
 pub use url_safety::is_safe_url;
 
 /// Crate version (from Cargo.toml).
