@@ -1,0 +1,71 @@
+{
+  "header": {
+    "type": "esummary",
+    "version": "0.3"
+  },
+  "result": {
+    "uids": [
+      "39000001",
+      "39000002",
+      "39000003"
+    ],
+    "39000001": {
+      "uid": "39000001",
+      "title": "Borrow Checking in Practice",
+      "fulljournalname": "Journal of Biomedical Systems",
+      "source": "J Biomed Syst",
+      "pubdate": "2023 Jun 14",
+      "authors": [
+        {
+          "name": "Lovelace A"
+        },
+        {
+          "name": "Hopper G"
+        },
+        {
+          "name": "Kay A"
+        }
+      ],
+      "articleids": [
+        {
+          "idtype": "pubmed",
+          "idvalue": "39000001"
+        },
+        {
+          "idtype": "doi",
+          "idvalue": "10.5555/pubmed.1"
+        }
+      ]
+    },
+    "39000002": {
+      "uid": "39000002",
+      "title": "Concurrent Queues for Clinical Pipelines",
+      "source": "J Cardiovasc Res",
+      "pubdate": "2022 Nov",
+      "authors": [
+        {
+          "name": "Liskov B"
+        }
+      ],
+      "articleids": [
+        {
+          "idtype": "pubmed",
+          "idvalue": "39000002"
+        }
+      ]
+    },
+    "39000003": {
+      "uid": "39000003",
+      "title": "Lock-Free Scheduling in Synthetic Medicine",
+      "fulljournalname": "Annals of Synthetic Medicine",
+      "source": "Ann Synth Med",
+      "pubdate": "2021",
+      "articleids": [
+        {
+          "idtype": "pubmed",
+          "idvalue": "39000003"
+        }
+      ]
+    }
+  }
+}

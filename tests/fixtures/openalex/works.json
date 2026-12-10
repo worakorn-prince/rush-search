@@ -1,0 +1,67 @@
+{
+  "meta": {
+    "count": 3,
+    "per_page": 3
+  },
+  "results": [
+    {
+      "id": "https://openalex.org/W1000000001",
+      "doi": "https://doi.org/10.5555/openalex.study.1",
+      "display_name": "Memory Safety Without Garbage Collection",
+      "publication_year": 2023,
+      "publication_date": "2023-06-14",
+      "authorships": [
+        {
+          "author": {
+            "display_name": "Ada Lovelace"
+          }
+        },
+        {
+          "author": {
+            "display_name": "Grace Hopper"
+          }
+        },
+        {
+          "author": {
+            "display_name": "Alan Kay"
+          }
+        }
+      ],
+      "primary_location": {
+        "source": {
+          "display_name": "Journal of Systems"
+        }
+      }
+    },
+    {
+      "id": "https://openalex.org/W1000000002",
+      "doi": "10.5555/openalex.study.2",
+      "title": "Concurrent Data Structures Revisited",
+      "publication_year": 2022,
+      "publication_date": "2022-11-02",
+      "authorships": [
+        {
+          "author": {
+            "display_name": "Barbara Liskov"
+          }
+        }
+      ],
+      "primary_location": {
+        "source": {
+          "display_name": "Distributed Computing"
+        }
+      }
+    },
+    {
+      "id": "https://openalex.org/W1000000003",
+      "doi": null,
+      "display_name": "A Note on Lock-Free Queues",
+      "publication_year": 2021,
+      "publication_date": "2021-01-15",
+      "authorships": [],
+      "primary_location": {
+        "source": null
+      }
+    }
+  ]
+}

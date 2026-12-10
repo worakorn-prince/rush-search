@@ -1,0 +1,286 @@
+//! OpenAlex search engine implementation.
+//! Uses the public `/works` REST API, which returns scholarly works as JSON.
+
+use crate::categories::{SearchCategory, SearchFilters};
+use crate::engines::base::{Engine, SearchResult};
+use crate::error::AppError;
+use crate::httpfetch::HttpFetcher;
+use chrono::{DateTime, NaiveDate, Utc};
+use futures::future::BoxFuture;
+use serde_json::Value;
+use std::sync::Arc;
+
+/// OpenAlex scholarly works search.
+#[derive(Debug, Clone)]
+pub struct OpenAlexEngine {
+    fetcher: Arc<HttpFetcher>,
+}
+
+impl OpenAlexEngine {
+    /// Create a new OpenAlex engine with the given HTTP fetcher.
+    pub fn new(fetcher: Arc<HttpFetcher>) -> Self {
+        Self { fetcher }
+    }
+}
+
+/// Collapse runs of whitespace into single spaces and trim the ends.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Non-empty, whitespace-collapsed string value of a JSON field.
+fn string_field(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .filter(|text| !text.is_empty())
+}
+
+/// Resolve the work URL from `doi` (prefixing raw DOIs) or fall back to `id`.
+fn work_url(item: &Value) -> Option<String> {
+    if let Some(doi) = string_field(item, "doi") {
+        if doi.starts_with("http://") || doi.starts_with("https://") {
+            return Some(doi);
+        }
+        return Some(format!("https://doi.org/{doi}"));
+    }
+    string_field(item, "id")
+}
+
+/// First two author display names.
+fn author_names(item: &Value) -> Vec<String> {
+    item.get("authorships")
+        .and_then(Value::as_array)
+        .map(|authorships| {
+            authorships
+                .iter()
+                .filter_map(|authorship| {
+                    authorship
+                        .get("author")
+                        .and_then(|author| author.get("display_name"))
+                        .and_then(Value::as_str)
+                })
+                .map(collapse_whitespace)
+                .filter(|name| !name.is_empty())
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Compose `source · authors · year` from the fields OpenAlex provides.
+fn work_snippet(item: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(source) = item
+        .get("primary_location")
+        .and_then(|location| location.get("source"))
+        .and_then(|source| source.get("display_name"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .filter(|name| !name.is_empty())
+    {
+        parts.push(source);
+    }
+
+    let authors = author_names(item);
+    if !authors.is_empty() {
+        parts.push(authors.join(", "));
+    }
+
+    if let Some(year) = item.get("publication_year").and_then(Value::as_i64) {
+        parts.push(year.to_string());
+    }
+
+    parts.join(" · ")
+}
+
+/// Parse a `YYYY-MM-DD` publication date into UTC midnight.
+fn parse_publication_date(value: &str) -> Option<DateTime<Utc>> {
+    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|datetime| datetime.and_utc())
+}
+
+impl Engine for OpenAlexEngine {
+    fn name(&self) -> &str {
+        "openalex"
+    }
+
+    fn categories(&self) -> Vec<SearchCategory> {
+        vec![SearchCategory::Academic]
+    }
+
+    fn description(&self) -> &str {
+        "OpenAlex scholarly works search"
+    }
+
+    fn build_url(
+        &self,
+        query: &str,
+        max_results: usize,
+        _filters: Option<&SearchFilters>,
+    ) -> String {
+        let per_page = max_results.clamp(1, 50);
+        format!(
+            "https://api.openalex.org/works?search={}&per-page={}",
+            urlencoding::encode(query),
+            per_page
+        )
+    }
+
+    fn parse(&self, payload: &str) -> Vec<SearchResult> {
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return Vec::new();
+        };
+        let Some(items) = value.get("results").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+
+        let mut results = Vec::new();
+        for item in items {
+            let url = work_url(item);
+            let title = string_field(item, "display_name")
+                .or_else(|| string_field(item, "title"))
+                .or_else(|| url.clone());
+            let (Some(title), Some(url)) = (title, url) else {
+                continue;
+            };
+
+            let published = item
+                .get("publication_date")
+                .and_then(Value::as_str)
+                .and_then(parse_publication_date);
+
+            results.push(SearchResult {
+                title,
+                url,
+                snippet: work_snippet(item),
+                engine: self.name().to_string(),
+                rank: results.len() + 1,
+                category: Some(SearchCategory::Academic),
+                published,
+            });
+        }
+
+        results
+    }
+
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        max_results: usize,
+        filters: Option<&'a SearchFilters>,
+    ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
+        Box::pin(async move {
+            let url = self.build_url(query, max_results, filters);
+            let response = self.fetcher.fetch_text(&url).await?;
+            let mut results = self.parse(&response);
+            results.truncate(max_results);
+            Ok(results)
+        })
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use reqwest::Client;
+
+    fn test_engine() -> OpenAlexEngine {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("client builds");
+        let fetcher = Arc::new(HttpFetcher::new(client, &AppConfig::default()));
+        OpenAlexEngine::new(fetcher)
+    }
+
+    #[test]
+    fn test_parse_openalex_fixture() {
+        let engine = test_engine();
+        let payload = include_str!("../../tests/fixtures/openalex/works.json");
+        let results = engine.parse(payload);
+
+        assert!(
+            results.len() >= 3,
+            "expected at least 3 results, got {}",
+            results.len()
+        );
+
+        for (index, result) in results.iter().enumerate() {
+            assert!(!result.title.is_empty(), "title should not be empty");
+            assert!(!result.url.is_empty(), "url should not be empty");
+            assert!(!result.snippet.is_empty(), "snippet should not be empty");
+            assert_eq!(result.engine, "openalex");
+            assert_eq!(result.rank, index + 1);
+            assert_eq!(result.category, Some(SearchCategory::Academic));
+        }
+
+        assert_eq!(results[0].title, "Memory Safety Without Garbage Collection");
+        assert_eq!(results[0].url, "https://doi.org/10.5555/openalex.study.1");
+        assert!(results[0].snippet.contains("Journal of Systems"));
+        assert!(results[0].snippet.contains("Ada Lovelace"));
+        assert!(results[0].snippet.contains("Grace Hopper"));
+        assert!(results[0].snippet.contains("2023"));
+        assert!(
+            !results[0].snippet.contains("Alan Kay"),
+            "only the first two authors should be included"
+        );
+        assert!(results[0].published.is_some());
+
+        assert_eq!(results[1].title, "Concurrent Data Structures Revisited");
+        assert_eq!(results[1].url, "https://doi.org/10.5555/openalex.study.2");
+
+        assert_eq!(
+            results[2].url, "https://openalex.org/W1000000003",
+            "works without a DOI should fall back to the OpenAlex id"
+        );
+        assert!(!results[2].snippet.is_empty());
+    }
+
+    #[test]
+    fn test_parse_openalex_empty_response() {
+        let engine = test_engine();
+        assert!(engine.parse("").is_empty());
+        assert!(engine.parse("{}").is_empty());
+        assert!(engine.parse("[]").is_empty());
+        assert!(engine.parse("{\"results\":[]}").is_empty());
+        assert!(engine.parse("{\"results\":\"nope\"}").is_empty());
+    }
+
+    #[test]
+    fn test_build_url_openalex_encodes_query() {
+        let engine = test_engine();
+        let url = engine.build_url("rust programming", 5, None);
+        assert!(url.contains("https://api.openalex.org/works"));
+        assert!(url.contains("search=rust%20programming"));
+        assert!(url.contains("per-page=5"));
+    }
+
+    #[test]
+    fn test_parse_openalex_malformed() {
+        let engine = test_engine();
+        assert!(engine.parse("{\"results\":[").is_empty());
+
+        let partial = engine.parse("{\"results\":[{\"id\":\"https://openalex.org/W9\"}]}");
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].title, "https://openalex.org/W9");
+        assert_eq!(partial[0].url, "https://openalex.org/W9");
+        assert!(partial[0].snippet.is_empty());
+        assert!(partial[0].published.is_none());
+
+        let bad_date = engine.parse(
+            "{\"results\":[{\"id\":\"https://openalex.org/W8\",\"display_name\":\"X\",\"publication_date\":\"not-a-date\"}]}",
+        );
+        assert_eq!(bad_date.len(), 1);
+        assert_eq!(bad_date[0].title, "X");
+        assert!(bad_date[0].published.is_none());
+    }
+}

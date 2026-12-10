@@ -9,8 +9,9 @@ content of pages, and caches results locally.
 
 ## Features (MVP)
 
-- **Search**: concurrent fan-out to DuckDuckGo, Bing, Mojeek, Wikipedia,
-  arXiv and Crossref, fused with Reciprocal Rank Fusion (RRF), deduplicated,
+- **Search**: concurrent fan-out to DuckDuckGo, Bing and Mojeek (web),
+  Wikipedia (reference), arXiv, Crossref, OpenAlex and PubMed (academic), and
+  GitHub (code), fused with Reciprocal Rank Fusion (RRF), deduplicated,
   filtered, and attributed per engine. Circuit breaker + fallback-engine rescue
   when a primary engine fails.
 - **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
@@ -138,10 +139,11 @@ Tool argument notes:
   alphanumerics plus `.`/`-`/`_`, ≤ 100 chars).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
-  `other`. The default pool covers three category groups: DuckDuckGo, Bing and
-  Mojeek tag every result as `web`, Wikipedia tags its results as `reference`,
-  and arXiv and Crossref tag theirs as `academic`. Filtering on a category no
-  engine produces (for example `news`) returns no results.
+  `other`. The default pool covers four category groups: DuckDuckGo, Bing and
+  Mojeek tag every result as `web`; Wikipedia tags its results as `reference`;
+  arXiv, Crossref, OpenAlex and PubMed tag theirs as `academic`; and GitHub
+  tags its results as `code`. Filtering on a category no engine produces (for
+  example `news`) returns no results.
 - `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
   (anything else is treated as `"ทั้งหมด"` / all).
 - `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value
@@ -248,7 +250,13 @@ See `docs/architecture.md` for the full design.
   resumes or retries partial transfers (no HTTP range/resume support yet).
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
-  breaker and fallback rescue, but result quality can vary over time.
+  breaker and fallback rescue, but result quality can vary over time. OpenAlex
+  and PubMed are public APIs without keys, and GitHub is queried anonymously.
+- **GitHub rate limits without auth**: the `github` engine calls the public
+  search API unauthenticated, which GitHub throttles aggressively (roughly 10
+  requests/minute per IP). Expect empty results or HTTP 403 under load until a
+  token is wired in; the other engines keep working because failures are
+  per-engine.
 
 ## License
 
