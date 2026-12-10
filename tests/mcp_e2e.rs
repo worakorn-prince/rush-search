@@ -5,8 +5,8 @@
 //! from a local loopback HTTP server (with `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS=true`),
 //! and verifies the argument validation errors.
 //!
-//! No real network traffic: `search`/`research` are never invoked with payloads
-//! that would fan out to the real engines.
+//! No real network traffic: `search`/`research`/`paper_graph`/`ask` are never
+//! invoked with payloads that would fan out to the real engines.
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
@@ -127,6 +127,38 @@ fn spawn_html_server(body: &'static str) -> String {
     format!("http://{addr}")
 }
 
+/// Serve raw `bytes` with `content_type` on every connection of a loopback
+/// listener; returns the base URL.
+fn spawn_raw_server(bytes: Vec<u8>, content_type: &'static str) -> String {
+    let bytes = std::sync::Arc::new(bytes);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let body = bytes.clone();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Build a minimal PDF (lopdf) with extractable text "E2E PDF Fixture".
+fn make_pdf_bytes() -> Vec<u8> {
+    // Use the pre-built fixture that is known to parse correctly with lopdf 0.42.
+    // Generating a PDF programmatically can produce a file that lopdf cannot
+    // re-open (e.g. cross-reference table issues), so we reuse the fixture.
+    std::fs::read("tests/fixtures/docs/sample.pdf").expect("read PDF fixture")
+}
+
 struct ServerHandle {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
@@ -135,15 +167,19 @@ struct ServerHandle {
 }
 
 impl ServerHandle {
-    fn spawn(cache_dir: &std::path::Path) -> Self {
+    fn spawn(cache_dir: &std::path::Path, extra_env: &[(&str, &str)]) -> Self {
         let bin = server_binary();
-        let mut child = Command::new(bin.clone())
-            .env("RUSH_SEARCH_ALLOW_PRIVATE_HOSTS", "true")
-            .env("RUSH_SEARCH_CACHE_DIR", cache_dir)
-            .env("RUSH_SEARCH_LOG_LEVEL", "warn")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let mut cmd = Command::new(bin.clone());
+        cmd.env("RUSH_SEARCH_ALLOW_PRIVATE_HOSTS", "true");
+        cmd.env("RUSH_SEARCH_CACHE_DIR", cache_dir);
+        cmd.env("RUSH_SEARCH_LOG_LEVEL", "warn");
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("failed to spawn '{}': {e}", bin));
 
@@ -280,6 +316,38 @@ const E2E_ARTICLE: &str = r#"<html>
 </body>
 </html>"#;
 
+const E2E_STRUCTURED_HTML: &str = r#"<html>
+<head>
+  <title>Structured Page</title>
+  <link rel="canonical" href="https://example.com/canonical">
+  <meta property="og:title" content="OG Title">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://example.com/og.jpg">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:site" content="@example">
+  <meta name="description" content="A description meta.">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"Article","headline":"JSON-LD Headline","author":"Jane Doe"}
+  </script>
+</head>
+<body>
+  <div itemscope itemtype="https://schema.org/Product">
+    <span itemprop="name">Product Name</span>
+    <span itemprop="price">9.99</span>
+  </div>
+</body>
+</html>"#;
+
+const E2E_COMPARE_PAGE_A: &str = r#"<html><head><title>Compare A</title></head><body>
+<article><h1>Page A</h1><p>Shared keyword alpha beta gamma.</p><p>Unique to A only delta.</p></article>
+</body></html>"#;
+
+const E2E_COMPARE_PAGE_B: &str = r#"<html><head><title>Compare B</title></head><body>
+<article><h1>Page B</h1><p>Shared keyword alpha beta gamma.</p><p>Unique to B only epsilon.</p></article>
+</body></html>"#;
+
+const DOWNLOAD_FILE_BODY: &[u8] = b"small download fixture content for rush-search e2e test";
+
 const EXPECTED_TOOLS: [&str; 14] = [
     "ping",
     "server_info",
@@ -300,7 +368,7 @@ const EXPECTED_TOOLS: [&str; 14] = [
 #[test]
 fn e2e_handshake_and_full_tool_inventory() {
     let temp = tempfile::TempDir::new().unwrap();
-    let mut server = ServerHandle::spawn(temp.path());
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
 
     send(&mut server.stdin, &json_rpc(2, "tools/list", None));
     let stderr = drain_stderr(&server.stderr_rx);
@@ -335,14 +403,12 @@ fn e2e_handshake_and_full_tool_inventory() {
     }
 
     for tool in tools {
-        // Descriptions must be present and non-empty.
         let description = tool["description"].as_str().unwrap_or("");
         assert!(
             !description.trim().is_empty(),
             "tool '{}' has an empty description: {tool}",
             tool["name"]
         );
-        // Every tool must advertise an input schema object.
         assert!(
             tool["inputSchema"].is_object(),
             "tool '{}' has no inputSchema: {tool}",
@@ -356,16 +422,14 @@ fn e2e_handshake_and_full_tool_inventory() {
 #[test]
 fn e2e_ping_and_server_info_roundtrip() {
     let temp = tempfile::TempDir::new().unwrap();
-    let mut server = ServerHandle::spawn(temp.path());
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
 
-    // ping without echo
     let resp = server.call(3, "ping", serde_json::json!({}));
     let stderr = drain_stderr(&server.stderr_rx);
     let text = result_text(&resp, &stderr);
     assert!(text.starts_with("pong"), "unexpected ping response: {text}");
     assert!(text.contains("uptime_ms="), "missing uptime_ms: {text}");
 
-    // ping with echo
     let resp = server.call(4, "ping", serde_json::json!({ "echo": "e2e" }));
     let stderr = drain_stderr(&server.stderr_rx);
     let text = result_text(&resp, &stderr);
@@ -374,7 +438,6 @@ fn e2e_ping_and_server_info_roundtrip() {
         "unexpected ping echo response: {text}"
     );
 
-    // server_info
     let resp = server.call(5, "server_info", serde_json::json!({}));
     let stderr = drain_stderr(&server.stderr_rx);
     let info: serde_json::Value =
@@ -394,7 +457,7 @@ fn e2e_fetch_json_offline() {
     let temp = tempfile::TempDir::new().unwrap();
     let base = spawn_html_server(E2E_ARTICLE);
     let url = format!("{base}/page");
-    let mut server = ServerHandle::spawn(temp.path());
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
 
     let resp = server.call(6, "fetch", serde_json::json!({ "url": url }));
     let stderr = drain_stderr(&server.stderr_rx);
@@ -435,7 +498,7 @@ fn e2e_fetch_markdown_offline() {
     let temp = tempfile::TempDir::new().unwrap();
     let base = spawn_html_server(E2E_ARTICLE);
     let url = format!("{base}/page");
-    let mut server = ServerHandle::spawn(temp.path());
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
 
     let resp = server.call(
         7,
@@ -464,12 +527,218 @@ fn e2e_fetch_markdown_offline() {
 }
 
 #[test]
+fn e2e_cache_search_after_fetch() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let base = spawn_html_server(E2E_ARTICLE);
+    let url = format!("{base}/page");
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
+
+    let resp = server.call(8, "fetch", serde_json::json!({ "url": url }));
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "fetch failed: {resp} (stderr: {stderr})"
+    );
+
+    let resp = server.call(
+        9,
+        "cache_search",
+        serde_json::json!({ "query": "Paragraph" }),
+    );
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "cache_search error: {resp} (stderr: {stderr})"
+    );
+    let text = result_text(&resp, &stderr);
+    let value: serde_json::Value = serde_json::from_str(text).expect("cache_search returns JSON");
+    assert!(value["total"].as_u64().unwrap_or(0) >= 1, "text: {text}");
+    let found = value["results"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .any(|r| r["url"].as_str().unwrap_or("") == url);
+    assert!(found, "cached page not found in results: {text}");
+
+    server.finish();
+}
+
+#[test]
+fn e2e_extract_structured_offline() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let base = spawn_html_server(E2E_STRUCTURED_HTML);
+    let url = format!("{base}/page");
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
+
+    let resp = server.call(10, "extract_structured", serde_json::json!({ "url": url }));
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "extract_structured error: {resp} (stderr: {stderr})"
+    );
+    let data: serde_json::Value =
+        serde_json::from_str(result_text(&resp, &stderr)).expect("extract_structured returns JSON");
+    assert_eq!(data["title"], "Structured Page");
+    assert_eq!(data["canonical"], "https://example.com/canonical");
+    assert_eq!(data["open_graph"]["og:title"], "OG Title");
+    assert_eq!(data["open_graph"]["og:type"], "website");
+    assert_eq!(data["open_graph"]["og:image"], "https://example.com/og.jpg");
+    assert_eq!(data["twitter"]["twitter:card"], "summary");
+    assert_eq!(data["twitter"]["twitter:site"], "@example");
+    assert_eq!(data["meta"]["description"], "A description meta.");
+    assert!(
+        data["json_ld"].is_array(),
+        "json_ld must be an array: {data}"
+    );
+    assert_eq!(data["json_ld"][0]["headline"], "JSON-LD Headline");
+    assert_eq!(data["json_ld"][0]["author"], "Jane Doe");
+    assert!(
+        data["microdata"].is_array(),
+        "microdata must be an array: {data}"
+    );
+    assert_eq!(data["invalid_json_ld"].as_u64().unwrap_or(999), 0);
+
+    server.finish();
+}
+
+#[test]
+fn e2e_compare_two_pages() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let base_a = spawn_html_server(E2E_COMPARE_PAGE_A);
+    let base_b = spawn_html_server(E2E_COMPARE_PAGE_B);
+    let url_a = format!("{base_a}/a");
+    let url_b = format!("{base_b}/b");
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
+
+    let resp = server.call(11, "compare", serde_json::json!({ "urls": [url_a, url_b] }));
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "compare error: {resp} (stderr: {stderr})"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(result_text(&resp, &stderr)).expect("compare returns JSON");
+    assert!(
+        report["pages"].is_array(),
+        "pages must be an array: {report}"
+    );
+    assert_eq!(report["pages"].as_array().unwrap().len(), 2);
+    assert!(
+        report["similarities"].is_array(),
+        "similarities must be an array: {report}"
+    );
+    assert!(
+        report["shared_terms"].is_array(),
+        "shared_terms must be an array: {report}"
+    );
+    assert!(
+        report["unique_terms"].is_array(),
+        "unique_terms must be an array: {report}"
+    );
+
+    server.finish();
+}
+
+#[test]
+fn e2e_download_loopback() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let base = spawn_raw_server(DOWNLOAD_FILE_BODY.to_vec(), "application/octet-stream");
+    let url = format!("{base}/file.bin");
+    let download_dir = tempfile::TempDir::new().unwrap();
+    let mut server = ServerHandle::spawn(
+        temp.path(),
+        &[(
+            "RUSH_SEARCH_DOWNLOAD_DIR",
+            download_dir.path().to_str().unwrap(),
+        )],
+    );
+
+    let resp = server.call(
+        12,
+        "download",
+        serde_json::json!({ "url": url, "filename": "fixture.bin" }),
+    );
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "download error: {resp} (stderr: {stderr})"
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(result_text(&resp, &stderr)).expect("download returns JSON");
+    assert_eq!(result["url"], url);
+    assert_eq!(result["filename"], "fixture.bin");
+    assert_eq!(
+        result["bytes"].as_u64().unwrap(),
+        DOWNLOAD_FILE_BODY.len() as u64
+    );
+    let sha = result["sha256"].as_str().unwrap();
+    assert_eq!(sha.len(), 64, "sha256 must be 64 hex chars: {sha}");
+    assert!(
+        sha.chars().all(|c| c.is_ascii_hexdigit()),
+        "sha256 must be hex: {sha}"
+    );
+    assert!(
+        result["content_type"]
+            .as_str()
+            .unwrap_or("")
+            .contains("octet-stream")
+    );
+    let path = result["path"].as_str().unwrap();
+    assert!(!path.is_empty());
+    let path_norm = path.strip_prefix("\\?\\").unwrap_or(path);
+    assert!(
+        std::path::Path::new(path_norm).exists(),
+        "downloaded file must exist: {path}"
+    );
+    let download_dir_canonical = std::fs::canonicalize(download_dir.path()).unwrap();
+    assert!(
+        path_norm.starts_with(download_dir_canonical.to_str().unwrap()),
+        "file must be inside download dir: {path} vs {:?}",
+        download_dir_canonical
+    );
+
+    server.finish();
+}
+
+#[test]
+fn e2e_read_doc_pdf_loopback() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let pdf_bytes = make_pdf_bytes();
+    let base = spawn_raw_server(pdf_bytes, "application/pdf");
+    let url = format!("{base}/doc.pdf");
+    let mut server =
+        ServerHandle::spawn(temp.path(), &[("RUSH_SEARCH_ALLOW_PRIVATE_HOSTS", "true")]);
+
+    let resp = server.call(
+        13,
+        "read_doc",
+        serde_json::json!({ "source": url, "format": "json" }),
+    );
+    let stderr = drain_stderr(&server.stderr_rx);
+    assert!(
+        resp["error"].is_null(),
+        "read_doc error: {resp} (stderr: {stderr})"
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(result_text(&resp, &stderr)).expect("read_doc returns JSON");
+    assert_eq!(result["kind"], "pdf");
+    assert!(
+        result["text"].as_str().unwrap().contains("Rush Search PDF"),
+        "text: {result}"
+    );
+    assert!(result["chars"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(result["truncated"], false);
+
+    server.finish();
+}
+
+#[test]
 fn e2e_validation_errors() {
     let temp = tempfile::TempDir::new().unwrap();
-    let mut server = ServerHandle::spawn(temp.path());
+    let mut server = ServerHandle::spawn(temp.path(), &[]);
 
     // fetch without `url` (rejected during argument deserialization)
-    let resp = server.call(8, "fetch", serde_json::json!({}));
+    let resp = server.call(14, "fetch", serde_json::json!({}));
     let message = tool_error_message(&resp);
     assert!(
         message.contains("url"),
@@ -477,7 +746,7 @@ fn e2e_validation_errors() {
     );
 
     // fetch_batch with an empty urls list
-    let resp = server.call(9, "fetch_batch", serde_json::json!({ "urls": [] }));
+    let resp = server.call(15, "fetch_batch", serde_json::json!({ "urls": [] }));
     assert_json_rpc_error(&resp, Some(-32602));
     assert!(
         resp["error"]["message"]
@@ -488,7 +757,7 @@ fn e2e_validation_errors() {
     );
 
     // research with a blank query
-    let resp = server.call(10, "research", serde_json::json!({ "query": "   " }));
+    let resp = server.call(16, "research", serde_json::json!({ "query": "   " }));
     assert_json_rpc_error(&resp, Some(-32602));
     assert!(
         resp["error"]["message"]
@@ -500,7 +769,7 @@ fn e2e_validation_errors() {
 
     // research with max_results = 0
     let resp = server.call(
-        11,
+        17,
         "research",
         serde_json::json!({ "query": "rust", "max_results": 0 }),
     );
@@ -515,7 +784,7 @@ fn e2e_validation_errors() {
 
     // fetch with an unsupported format (rejected before any network access)
     let resp = server.call(
-        12,
+        18,
         "fetch",
         serde_json::json!({ "url": "http://127.0.0.1:1/page", "format": "xml" }),
     );
@@ -525,6 +794,51 @@ fn e2e_validation_errors() {
     assert!(
         message.contains("markdown"),
         "unexpected message: {message}"
+    );
+
+    // compare with only 1 URL
+    let resp = server.call(
+        19,
+        "compare",
+        serde_json::json!({ "urls": ["http://127.0.0.1:1/page"] }),
+    );
+    assert_json_rpc_error(&resp, Some(-32602));
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("between 2 and 10"),
+        "unexpected message: {resp}"
+    );
+
+    // read_doc with empty source
+    let resp = server.call(20, "read_doc", serde_json::json!({ "source": "" }));
+    assert_json_rpc_error(&resp, Some(-32602));
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("source"),
+        "unexpected message: {resp}"
+    );
+
+    // paper_graph with empty identifier
+    let resp = server.call(21, "paper_graph", serde_json::json!({ "identifier": "" }));
+    assert_json_rpc_error(&resp, Some(-32602));
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("identifier"),
+        "unexpected message: {resp}"
+    );
+
+    // ask with empty query (backend off -> validation fires first)
+    let resp = server.call(22, "ask", serde_json::json!({ "query": "   " }));
+    let message = tool_error_message(&resp);
+    assert!(
+        message.contains("query"),
+        "unexpected message: {message} ({resp})"
     );
 
     server.finish();
