@@ -1,35 +1,54 @@
-﻿ภาษาไทย: [README.th.md](README.th.md)
+﻿# rush-search
 
-# rush-search
+<p align="center"><img src="access/rush_search_logo_dark_2000.png" alt="rush-search logo" width="220"></p>
 
-<p align="center"><img src="access/rush_search_logo_dark_2000.png" alt="rush-search logo" width="180"></p>
+<p align="center"><strong>rush-search</strong> is a keyless <strong>Rust MCP server</strong> for multi-engine web search, page fetch, and research over <strong>stdio</strong> — no API keys required.</p>
 
-A keyless **Rust MCP server** for multi-engine web search, page fetch, and
-research over stdio (JSON-RPC on stdin/stdout; logs go to stderr only).
-No API keys are required for the core tools: it talks to public search
-engines, extracts the main content of pages, and caches results locally
-(SQLite + FTS5). It exposes 14 tools backed by 9 engines: duckduckgo, bing,
-mojeek, wikipedia, arxiv, crossref, openalex, pubmed, and github.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v0.1.0-blue?style=flat-square" alt="Version v0.1.0">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/transport-MCP%20stdio-orange?style=flat-square" alt="Transport MCP stdio">
+</p>
 
-## What it does
+<p align="center">
+  <a href="#install">🚀 Install</a> ·
+  <a href="#tools">🔧 Tools</a> ·
+  <a href="docs/getting-started.md">📚 Full documentation</a> ·
+  <a href="README.th.md">🇹🇭 ภาษาไทย</a>
+</p>
 
-- **Search** 9 engines concurrently (web, reference, academic, code), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
-- **Fetch** a single URL or batch-fetch up to 50 URLs behind an SSRF guard with manually validated redirects, reader-mode extraction, and SQLite caching (optional browser fallback for JavaScript pages).
-- **Research**: search, then fetch the full extracted content of the top results in one call.
-- **Ask**: summarize the top fetched pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
-- **cache_search**: full-text search (SQLite FTS5) over pages already fetched and cached, with collapsed snippets.
-- **extract_structured / compare**: pull JSON-LD, Open Graph, Twitter Card, meta and microdata from a page, or lexically compare 2–10 pages.
-- **download / read_doc**: SSRF-guarded file downloads into a local directory, and PDF/DOCX text extraction from a URL or a sandboxed local file.
-- **paper_graph**: build an OpenAlex citation graph (references/citations) for an academic work.
-- **Formats**: JSON or Markdown per tool call; everything is cached locally with TTL expiry and LRU eviction. See the [full tool reference](docs/getting-started.md#mcp-tools-14).
+## ✨ At a glance
 
-## Install & Get Started
+| | |
+|---|---|
+| **Tools** | 14 |
+| **Engines** | 9 — duckduckgo, bing, mojeek, wikipedia, arxiv, crossref, openalex, pubmed, github |
+| **API key** | Not required for the core tools |
+| **Cache** | SQLite + FTS5, stored locally |
+| **Transport** | stdio (JSON-RPC on stdin/stdout; logs go to stderr only) |
+
+## 🧭 What it does
+
+- **Search** — 9 engines concurrently (web, reference, academic, code), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
+- **Fetch** — a single URL or a batch of up to 50 URLs behind an SSRF guard with manually validated redirects, reader-mode extraction, and SQLite caching (optional browser fallback for JavaScript pages).
+- **Research** — search, then fetch the full extracted content of the top results in one call.
+- **Ask** — summarize the top fetched pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
+- **cache_search** — full-text search (SQLite FTS5) over pages already fetched and cached, with collapsed snippets.
+- **extract_structured / compare** — pull JSON-LD, Open Graph, Twitter Card, meta and microdata from a page, or lexically compare 2–10 pages.
+- **download / read_doc** — SSRF-guarded file downloads into a local directory, and PDF/DOCX text extraction from a URL or a sandboxed local file.
+- **paper_graph** — build an OpenAlex citation graph (references/citations) for an academic work.
+- **Formats & cache** — JSON or Markdown per tool call; everything is cached locally with TTL expiry and LRU eviction.
+
+<a id="install"></a>
+
+## 🚀 Install & Get Started
 
 After building, the executable is at `target/release/rush-search.exe`
 (Windows) or `target/release/rush-search` (macOS/Linux).
 Full details for all three methods: [docs/getting-started.md](docs/getting-started.md).
 
-### 1. Tell your agent to install it (recommended)
+### 🤖 1. Tell your agent to install it (recommended)
 
 Copy this prompt to your agent (OpenCode / Claude Code / Codex):
 
@@ -41,9 +60,10 @@ rush-search, confirm `ping` returns `pong`, and report the result.
 Ask me before editing any config outside the project folder.
 ```
 
-Full prompt and step-by-step notes: [Method 1 in docs/getting-started.md](docs/getting-started.md#method-1-tell-your-agent-to-install-it-recommended-for-most-users).
+Full prompt and step-by-step notes:
+[Method 1 in docs/getting-started.md](docs/getting-started.md#method-1-tell-your-agent-to-install-it-recommended-for-most-users).
 
-### 2. Bootstrap (one-click)
+### ⚡ 2. Bootstrap (one-click)
 
 - Windows: double-click `bootstrap.bat` (or run `.\bootstrap.bat` in PowerShell).
 - macOS/Linux: run `./bootstrap.sh` (run `chmod +x bootstrap.sh` once first if needed).
@@ -51,9 +71,10 @@ Full prompt and step-by-step notes: [Method 1 in docs/getting-started.md](docs/g
 This builds a release binary if needed, creates `.rush-cache\` and
 `downloads\`, and registers `rush-search` globally with every harness found
 (OpenCode, Claude Code, Codex). Options (`--check`, `--harness`, `--snippet`)
-and uninstall: [Method 2 in docs/getting-started.md](docs/getting-started.md#method-2-install-via-bootstrap-one-click).
+and uninstall:
+[Method 2 in docs/getting-started.md](docs/getting-started.md#method-2-install-via-bootstrap-one-click).
 
-### 3. Manual
+### 🔧 3. Manual
 
 ```bash
 cargo build --release          # Windows: .\scripts\cargo.cmd build --release
@@ -66,7 +87,7 @@ using the absolute-path commands in
 and set up any other MCP client as described in
 [MCP Client setup](docs/getting-started.md#mcp-client-setup).
 
-## Verify
+## ✅ Verify
 
 Restart your harness, check `rush-search` appears in its MCP list
 (`opencode mcp list` / `claude mcp list` / `codex mcp list`), then call `ping`:
@@ -77,7 +98,9 @@ ping {}        ->  "pong"  (+ uptime_ms, and echo if provided)
 
 A `pong` reply means the installation works.
 
-## Tools (14)
+<a id="tools"></a>
+
+## 🔧 Tools (14)
 
 | Tool | Purpose |
 |------|---------|
@@ -99,10 +122,10 @@ A `pong` reply means the installation works.
 Argument details, defaults, and limits for every tool:
 [MCP Tools (14) in docs/getting-started.md](docs/getting-started.md#mcp-tools-14).
 
-## Configuration
+## ⚙️ Configuration
 
 Precedence: `RUSH_SEARCH_*` environment variables > `.env` file > built-in
-defaults. A short version: copy `.env.example` to `.env` and adjust only what
+defaults. Short version: copy `.env.example` to `.env` and adjust only what
 you need — note the template deliberately overrides two built-in defaults
 (`RUSH_SEARCH_FALLBACK_ENGINES=duckduckgo` instead of `mojeek`, and
 `RUSH_SEARCH_MAX_CONTENT_CHARS=200000` instead of `100000`).
@@ -111,30 +134,31 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 [docs/configuration.md](docs/configuration.md); start from
 [`.env.example`](.env.example).
 
-## Known limitations
+## ⚠️ Known limitations
 
-- **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources.
-- **Admin page has no authentication** — it is loopback-only and disabled by default; do not expose it beyond loopback.
-- **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
-- **PDF/DOCX extraction is basic** — only the embedded text layer is read; scanned PDFs have no OCR support.
-- **FTS5 does not segment Thai text written without spaces** — whitespace tokenization means contiguous Thai words are indexed as one long token, so per-word `cache_search` queries can miss.
-- **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
+> [!IMPORTANT]
+> - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources.
+> - **Admin page has no authentication** — it is loopback-only and disabled by default; do not expose it beyond loopback.
+> - **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
+> - **PDF/DOCX extraction is basic** — only the embedded text layer is read; scanned PDFs have no OCR support.
+> - **FTS5 does not segment Thai text written without spaces** — whitespace tokenization means contiguous Thai words are indexed as one long token, so per-word `cache_search` queries can miss.
+> - **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
 
-Full limitations, architecture, and pipeline notes:
+Full limitations, design, and pipeline notes:
 [docs/design-and-limitations.md](docs/design-and-limitations.md).
 
-## Tags (GitHub Topics)
+## 🏷️ Tags (GitHub Topics)
 
 Suggested topics to set after the repo is on GitHub:
 `mcp`, `mcp-server`, `rust`, `search-engine`, `web-search`, `tokio`, `rmcp`
 
-## License
+## 📄 License
 
 MIT — see [LICENSE](LICENSE).
 
-## Documentation
+## 📚 Documentation
 
 - [Getting started](docs/getting-started.md) — all three install methods, MCP client setup, full tool reference, offline smoke test.
 - [Configuration](docs/configuration.md) — every `RUSH_SEARCH_*` variable, keystore, prewarm, agent, admin, and paper-graph notes.
-- [Design & limitations](docs/design-and-limitations.md) — architecture/pipelines, cache, admin page, and the full known-limitations list.
+- [Design & limitations](docs/design-and-limitations.md) — design/pipelines, cache, admin page, and the full known-limitations list.
 - ภาษาไทย: [README.th.md](README.th.md)
