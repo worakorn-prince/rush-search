@@ -1,0 +1,288 @@
+//! Browser-based render fallback using an external Chromium/Chrome/Edge binary.
+//!
+//! The browser backend is **disabled by default** (`enabled = false`) and must be
+//! opted into with `RUSH_SEARCH_BROWSER_ENABLED=true`. It is intended only for
+//! pages that require JavaScript rendering.
+//!
+//! # Security
+//!
+//! The external browser follows redirects itself, so the SSRF guard can only
+//! inspect the *initial* URL. Enable this backend only when you trust the URL
+//! sources. When `allow_private_hosts` is `false`, loopback/private URLs are
+//! rejected up front (same as the HTTP fetcher).
+
+use crate::config::AppConfig;
+use crate::error::AppError;
+use crate::url_safety::is_safe_url;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command as TokioCommand;
+
+/// List of browser executable names tried (in order) when `chromium_path` is
+/// unset, searching the system `PATH`. Windows standard install paths are also
+/// checked for Chrome and Edge.
+const BROWSER_NAMES: [&str; 5] = [
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "chrome",
+    "msedge",
+];
+
+const WINDOWS_BROWSER_PATHS: [&str; 3] = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+];
+
+/// Renders a page via an external Chromium-compatible browser and returns the
+/// dumped DOM as a UTF-8 string.
+///
+/// `config` is cloned from [`AppConfig`] so the renderer carries its own
+/// browser and safety settings independent of the caller.
+#[derive(Debug, Clone)]
+pub struct BrowserRenderer {
+    config: crate::config::BrowserConfig,
+    safety: crate::config::SafetyConfig,
+}
+
+impl BrowserRenderer {
+    /// Create a renderer from application configuration.
+    pub fn new(config: &AppConfig) -> Self {
+        Self {
+            config: config.browser.clone(),
+            safety: config.safety.clone(),
+        }
+    }
+
+    /// Whether the browser backend is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    /// Whether the browser is enabled **and** an executable can be resolved.
+    ///
+    /// Returns `false` (never panics) when no binary is found.
+    pub fn is_available(&self) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        self.resolve_executable().is_some()
+    }
+
+    /// Build the command line to render `url`, returning the executable path
+    /// and its arguments. Returns `None` when no executable can be resolved.
+    pub fn build_command(&self, url: &str) -> Option<(PathBuf, Vec<String>)> {
+        let executable = self.resolve_executable()?;
+        let budget_ms = self.config.timeout_seconds.saturating_mul(1000) / 2;
+        let args = vec![
+            "--headless=new".to_string(),
+            "--disable-gpu".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-background-networking".to_string(),
+            format!("--virtual-time-budget={budget_ms}"),
+            "--dump-dom".to_string(),
+            url.to_string(),
+        ];
+        Some((executable, args))
+    }
+
+    /// Render `url` to a DOM string.
+    ///
+    /// Rejects unsafe URLs (SSRF guard) up front, spawns the browser with a
+    /// timeout, captures stdout (lossy UTF-8), caps output at
+    /// `max_content_chars * 4` bytes, and returns `AppError::FetchError` on
+    /// non-successful exit (including truncated stderr).
+    pub async fn render(&self, url: &str) -> Result<String, AppError> {
+        is_safe_url(url, &self.config_for_safety())?;
+
+        let Some((executable, args)) = self.build_command(url) else {
+            return Err(AppError::FetchError(
+                "no Chromium-compatible browser executable found".to_string(),
+            ));
+        };
+
+        let max_bytes = self.safety.max_content_chars.saturating_mul(4);
+        let timeout = std::time::Duration::from_secs(self.config.timeout_seconds);
+
+        let mut child = TokioCommand::new(&executable)
+            .args(&args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| AppError::FetchError(format!("failed to spawn browser: {e}")))?;
+
+        let mut stderr = String::new();
+        if let Some(mut stderr_handle) = child.stderr.take() {
+            let _ = stderr_handle.read_to_string(&mut stderr).await;
+        }
+
+        let timeout_result = tokio::time::timeout(timeout, async {
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| AppError::FetchError("failed to capture stdout".to_string()))?;
+            let mut bytes = Vec::new();
+            stdout
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| AppError::FetchError(format!("failed to read browser stdout: {e}")))?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| AppError::FetchError(format!("browser wait error: {e}")))?;
+            Ok::<(std::process::ExitStatus, Vec<u8>), AppError>((status, bytes))
+        })
+        .await;
+
+        let (status, bytes) = match timeout_result {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => return Err(e),
+            Err(_elapsed) => {
+                let _ = child.kill().await;
+                return Err(AppError::FetchError(format!(
+                    "browser render timed out after {timeout:?}"
+                )));
+            }
+        };
+
+        if !status.success() {
+            let detail = if stderr.is_empty() {
+                String::new()
+            } else {
+                let truncated: String = stderr.chars().take(500).collect();
+                format!(" (stderr: {truncated})")
+            };
+            return Err(AppError::FetchError(format!(
+                "browser exited with code {:?}{detail}",
+                status.code()
+            )));
+        }
+
+        let body = String::from_utf8_lossy(&bytes);
+        if body.len() > max_bytes {
+            return Ok(body.chars().take(max_bytes).collect::<String>());
+        }
+        Ok(body.to_string())
+    }
+
+    /// Resolve the browser executable path.
+    ///
+    /// Prefers `chromium_path` when set and existing, then searches `PATH` for
+    /// known names, then falls back to standard Windows install paths.
+    fn resolve_executable(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.config.chromium_path {
+            if path.exists() {
+                return Some(path.clone());
+            }
+        }
+
+        for name in BROWSER_NAMES {
+            if let Some(found) = which_in_path(name) {
+                return Some(found);
+            }
+        }
+
+        for p in WINDOWS_BROWSER_PATHS {
+            if Path::new(p).exists() {
+                return Some(PathBuf::from(p));
+            }
+        }
+
+        None
+    }
+
+    /// Build a throwaway `AppConfig`-like view exposing only safety settings
+    /// for the SSRF guard. `is_safe_url` takes `&AppConfig`; we reuse it by
+    /// constructing a minimal config.
+    fn config_for_safety(&self) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.browser = self.config.clone();
+        config.safety = self.safety.clone();
+        config
+    }
+}
+
+/// Search `PATH` for an executable name without the `which` crate (no new
+/// dependency). Mirrors `std::process::Command` resolution manually.
+fn which_in_path(name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var("PATH").ok()?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        // Windows executable extensions
+        for ext in ["exe", "cmd", "bat"] {
+            let with_ext = candidate.with_extension(ext);
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use tempfile::TempDir;
+
+    fn app_config(enabled: bool) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.browser.enabled = enabled;
+        config.safety.allow_private_hosts = true; // tests run on localhost
+        config
+    }
+
+    #[test]
+    fn test_build_command_contains_headless_and_dump_dom() {
+        let renderer = BrowserRenderer::new(&app_config(true));
+        let Some((_exe, args)) = renderer.build_command("https://example.com") else {
+            panic!("expected a command to be built");
+        };
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a == "--dump-dom"));
+        assert!(args.iter().any(|a| a == "https://example.com"));
+        assert!(args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
+    }
+
+    #[test]
+    fn test_is_available_false_when_disabled() {
+        let renderer = BrowserRenderer::new(&app_config(false));
+        assert!(!renderer.is_enabled());
+        assert!(!renderer.is_available());
+    }
+
+    #[test]
+    fn test_render_rejects_private_url_when_not_allowed() {
+        let mut config = app_config(true);
+        config.safety.allow_private_hosts = false;
+        let renderer = BrowserRenderer::new(&config);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(renderer.render("http://127.0.0.1/"));
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::UnsafeURLError(_) => {}
+            other => panic!("expected UnsafeURLError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_build_command_uses_configured_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let fake_exe = temp_dir.path().join("fake_chrome.exe");
+        File::create(&fake_exe).unwrap();
+
+        let mut config = app_config(true);
+        config.browser.chromium_path = Some(fake_exe.clone());
+        let renderer = BrowserRenderer::new(&config);
+        let Some((exe, _args)) = renderer.build_command("https://example.com") else {
+            panic!("expected a command");
+        };
+        assert_eq!(exe, fake_exe);
+    }
+}

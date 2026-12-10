@@ -2,6 +2,7 @@
 //! See `docs/architecture.md` for the design.
 
 pub mod aggregator;
+pub mod browser;
 pub mod cache;
 pub mod cache_search;
 pub mod categories;

@@ -1,6 +1,7 @@
 //! High-level fetch layer: orchestrates HTTP fetching, SSRF guard, reader-mode extraction,
 //! caching, and concurrent batch fetching with semaphore-based concurrency control.
 
+use crate::browser::BrowserRenderer;
 use crate::cache::{Cache, CachedPage};
 use crate::config::AppConfig;
 use crate::error::AppError;
@@ -63,6 +64,7 @@ pub struct Fetcher {
     cache: Arc<Cache>,
     config: AppConfig,
     semaphore: Arc<Semaphore>,
+    browser: Option<BrowserRenderer>,
 }
 
 impl Fetcher {
@@ -73,12 +75,18 @@ impl Fetcher {
     pub fn new(config: &AppConfig, cache: Arc<Cache>) -> Result<Self, AppError> {
         let http_fetcher = HttpFetcher::from_config(config)?;
         let semaphore = Arc::new(Semaphore::new(config.network.max_concurrent_fetch));
+        let browser = if config.browser.enabled {
+            Some(BrowserRenderer::new(config))
+        } else {
+            None
+        };
 
         Ok(Self {
             http_fetcher,
             cache,
             config: config.clone(),
             semaphore,
+            browser,
         })
     }
 
@@ -121,8 +129,42 @@ impl Fetcher {
         let (content, content_type) = self.fetch_raw(url).await?;
 
         // 5. Process based on content type
-        let (final_content, title, metadata) =
+        let (mut final_content, mut title, mut metadata) =
             self.process_content(url, &content, &content_type).await?;
+
+        // 5b. Browser fallback for HTML that extracted too little content.
+        let mime = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let browser_fallback = (mime == "text/html" || mime == "application/xhtml+xml")
+            && self.config.browser.enabled
+            && self.browser.as_ref().is_some_and(|b| b.is_available())
+            && final_content.chars().count() < 200;
+        if browser_fallback {
+            if let Ok(rendered) = self.browser.as_ref().unwrap().render(url).await {
+                match extract_main_content(&rendered, url) {
+                    Ok(reader_output) if !reader_output.markdown.is_empty() => {
+                        final_content = reader_output.markdown;
+                        title = reader_output.title.clone();
+                        metadata.insert("extraction_method".to_string(), "browser".to_string());
+                        if let Some(ref t) = reader_output.title {
+                            metadata.insert("original_title".to_string(), t.clone());
+                        }
+                    }
+                    _ => {
+                        tracing::warn!(
+                            url,
+                            "browser render extraction failed, keeping HTTP result"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(url, "browser render failed, keeping HTTP result");
+            }
+        }
 
         // 6. Create fetched page
         let mut page = FetchedPage::new(url.to_string(), final_content, content_type, title);
@@ -596,5 +638,28 @@ mod tests {
             }
             other => panic!("expected FetchError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_browser_fallback_disabled_keeps_http_result() {
+        // Default config has browser.enabled = false, so no browser call happens.
+        let config = test_config();
+        assert!(!config.browser.enabled);
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+        assert!(fetcher.browser.is_none());
+
+        let html = "<html><body><main><h1>Fallback Test</h1><p>Content</p></main></body></html>";
+        let url = spawn_test_server(html, "text/html");
+        let page = fetcher.fetch(&url).await.unwrap();
+        assert!(page.content.contains("Fallback Test"));
+        assert_eq!(
+            page.metadata.get("extraction_method"),
+            Some(&"reader_mode".to_string())
+        );
     }
 }

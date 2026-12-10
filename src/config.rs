@@ -8,9 +8,16 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Browser configuration placeholder (not used in MVP yet).
+/// Browser configuration for the Chromium-based render fallback.
+///
+/// `enabled` is `false` by default so the browser is never used unless the
+/// operator explicitly opts in. `chromium_path` points at a specific browser
+/// binary; when unset the renderer searches the system PATH for a known
+/// Chromium/Chrome/Edge executable.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrowserConfig {
+    pub enabled: bool,
+    pub chromium_path: Option<PathBuf>,
     pub headless: bool,
     pub pool_size: u32,
     pub timeout_seconds: u64,
@@ -120,6 +127,8 @@ impl Default for AppConfig {
                 rate_limit_per_min: 60,
             },
             browser: BrowserConfig {
+                enabled: false,
+                chromium_path: None,
                 headless: true,
                 pool_size: 2,
                 timeout_seconds: 60,
@@ -239,6 +248,17 @@ impl AppConfig {
             config.browser.timeout_seconds = v.parse().map_err(|e| {
                 AppError::ConfigError(format!("invalid RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS: {e}"))
             })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_BROWSER_ENABLED") {
+            config.browser.enabled = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_BROWSER_ENABLED: {e}"))
+            })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_CHROMIUM_PATH") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.browser.chromium_path = Some(PathBuf::from(trimmed));
+            }
         }
 
         // --- Safety ---
@@ -364,6 +384,8 @@ mod tests {
         assert_eq!(config.network.user_agent, "rush-search/0.1.0");
         assert_eq!(config.network.max_concurrent_fetch, 8);
         assert_eq!(config.network.rate_limit_per_min, 60);
+        assert!(!config.browser.enabled);
+        assert_eq!(config.browser.chromium_path, None);
         assert!(config.browser.headless);
         assert_eq!(config.browser.pool_size, 2);
         assert_eq!(config.browser.timeout_seconds, 60);
@@ -591,6 +613,40 @@ mod tests {
             AppConfig::from_env_vars(env_map(&[("RUSH_SEARCH_PREWARM", "false")]).into_iter())
                 .expect("prewarm override should load");
         assert!(!config.cache.prewarm_enabled);
+    }
+
+    #[test]
+    fn test_browser_enabled_default_false() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert!(!config.browser.enabled);
+    }
+
+    #[test]
+    fn test_browser_enabled_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_BROWSER_ENABLED", "true")]).into_iter(),
+        )
+        .expect("browser enabled override should load");
+        assert!(config.browser.enabled);
+    }
+
+    #[test]
+    fn test_chromium_path_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[(
+                "RUSH_SEARCH_CHROMIUM_PATH",
+                "C:/Program Files/Google/Chrome/Application/chrome.exe",
+            )])
+            .into_iter(),
+        )
+        .expect("chromium path override should load");
+        assert_eq!(
+            config.browser.chromium_path,
+            Some(std::path::PathBuf::from(
+                "C:/Program Files/Google/Chrome/Application/chrome.exe"
+            ))
+        );
     }
 
     #[test]

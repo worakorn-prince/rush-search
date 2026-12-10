@@ -178,9 +178,12 @@ impl Keystore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    static ENV_VAR_MUTEX: Mutex<()> = Mutex::new(());
 
     fn write_keystore(dir: &TempDir, name: &str, content: &str) -> PathBuf {
         let path = dir.path().join(name);
@@ -193,6 +196,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = write_keystore(&dir, "keystore.json", r#"{"github_token":"file-token"}"#);
         let ks = Keystore::new(path.clone());
+        let _env_guard = ENV_VAR_MUTEX.lock().unwrap();
         unsafe {
             std::env::set_var("RUSH_SEARCH_GITHUB_TOKEN", "env-token");
         }
@@ -200,6 +204,7 @@ mod tests {
         unsafe {
             std::env::remove_var("RUSH_SEARCH_GITHUB_TOKEN");
         }
+        drop(_env_guard);
         drop(ks);
         drop(path);
         let _ = dir;
@@ -210,10 +215,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = write_keystore(&dir, "keystore.json", r#"{"github_token":"file-token"}"#);
         let ks = Keystore::new(path);
+        let _env_guard = ENV_VAR_MUTEX.lock().unwrap();
         unsafe {
             std::env::remove_var("RUSH_SEARCH_GITHUB_TOKEN");
         }
         assert_eq!(ks.get("github_token"), Some("file-token".to_string()));
+        drop(_env_guard);
     }
 
     #[test]
