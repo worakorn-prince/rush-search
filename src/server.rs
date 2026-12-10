@@ -49,6 +49,7 @@ pub struct AppServer {
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
     keystore: Arc<Keystore>,
+    aggregator: Arc<Aggregator>,
     engine_stats: Arc<EngineStats>,
 }
 
@@ -87,6 +88,17 @@ impl AppServer {
         // Create fetcher (owns its own redirect-safe HTTP client)
         let fetcher = Arc::new(Fetcher::new(&config, Arc::clone(&cache))?);
 
+        // One long-lived aggregator for the whole server lifetime: its
+        // circuit breakers and rate limiter persist across requests.
+        // Per-request choices are passed via `search_with_options`.
+        let aggregator = Arc::new(Aggregator::new_with_engine_stats(
+            Arc::clone(&engine_registry),
+            Arc::new(TokenBucket::from_config(&config)),
+            &config.health,
+            AggregatorOptions::default(),
+            Arc::clone(&engine_stats),
+        ));
+
         Ok(Self {
             tool_router: Self::tool_router(),
             started_at: Instant::now(),
@@ -95,6 +107,7 @@ impl AppServer {
             cache,
             fetcher,
             keystore: Arc::new(Keystore::new(config.keystore.path.clone())),
+            aggregator,
             engine_stats,
         })
     }
@@ -130,6 +143,15 @@ impl AppServer {
     /// reports the live counters.
     pub fn engine_stats(&self) -> Arc<EngineStats> {
         Arc::clone(&self.engine_stats)
+    }
+
+    /// The single long-lived aggregator shared by every search, research
+    /// and ask request. Its circuit breakers and rate limiter persist
+    /// across requests; pass the same handle into the admin page
+    /// (`start_admin_with_aggregator`) so `/api/status` reports live
+    /// circuit states.
+    pub fn aggregator(&self) -> Arc<Aggregator> {
+        Arc::clone(&self.aggregator)
     }
 }
 
@@ -533,17 +555,9 @@ impl AppServer {
         let mut options: AggregatorOptions = args.into();
         options.concurrency_limit = self.config.network.max_concurrent_fetch;
 
-        // Create a fresh aggregator with the query-specific options
-        let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new_with_engine_stats(
-            Arc::clone(&self.engine_registry),
-            rate_limiter,
-            options,
-            Arc::clone(&self.engine_stats),
-        );
-
-        let results = aggregator
-            .search(&query)
+        let results = self
+            .aggregator
+            .search_with_options(&query, &options)
             .await
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
@@ -767,23 +781,21 @@ impl AppServer {
             concurrency_limit: self.config.network.max_concurrent_fetch,
             ..Default::default()
         };
-        let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new_with_engine_stats(
-            Arc::clone(&self.engine_registry),
-            rate_limiter,
-            options,
-            Arc::clone(&self.engine_stats),
-        );
 
         let research_options = ResearchOptions {
             max_pages: max_results,
             max_chars_per_page: args.max_chars,
         };
 
-        let items =
-            crate::research::research(&aggregator, &self.fetcher, &args.query, &research_options)
-                .await
-                .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+        let items = crate::research::research_with_search_options(
+            &self.aggregator,
+            &self.fetcher,
+            &args.query,
+            &research_options,
+            &options,
+        )
+        .await
+        .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
         text_result(format_research(&args.query, &items, format))
     }
@@ -1189,16 +1201,9 @@ impl AppServer {
             concurrency_limit: self.config.network.max_concurrent_fetch,
             ..Default::default()
         };
-        let rate_limiter = Arc::new(TokenBucket::from_config(&self.config));
-        let aggregator = Aggregator::new_with_engine_stats(
-            Arc::clone(&self.engine_registry),
-            rate_limiter,
-            options,
-            Arc::clone(&self.engine_stats),
-        );
-
-        let search_results = aggregator
-            .search(&args.query)
+        let search_results = self
+            .aggregator
+            .search_with_options(&args.query, &options)
             .await
             .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
@@ -1262,6 +1267,12 @@ pub async fn serve_stdio_with_engine_stats(
     engine_stats: Arc<EngineStats>,
 ) -> anyhow::Result<()> {
     let server = AppServer::new_with_engine_stats(config, engine_stats)?;
+    serve_stdio_with_server(server).await
+}
+
+/// Bootstrap the stdio MCP server from an already-built [`AppServer`]
+/// (so callers can share its aggregator/engine_stats with the admin page).
+pub async fn serve_stdio_with_server(server: AppServer) -> anyhow::Result<()> {
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
@@ -1287,6 +1298,33 @@ mod tests {
         let stat = second.get("bing").expect("failure recorded");
         assert_eq!(stat.failures, 1);
         assert_eq!(stat.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn test_app_server_aggregator_handle_is_shared() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = AppConfig::default();
+        config.cache.cache_dir = temp.path().to_path_buf();
+        config.cache.prewarm_enabled = false;
+        let server = AppServer::new(config).expect("server builds");
+
+        let first = server.aggregator();
+        let second = server.aggregator();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let cloned = server.clone();
+        assert!(Arc::ptr_eq(&first, &cloned.aggregator()));
+
+        assert!(Arc::ptr_eq(&first.engine_stats(), &server.engine_stats()));
+
+        let snapshots = first.circuit_snapshots();
+        assert!(!snapshots.is_empty(), "default engines have breakers");
+        assert!(
+            snapshots
+                .iter()
+                .all(|(_, state, _)| state.as_str() == "closed"),
+            "fresh breakers start closed: {snapshots:?}"
+        );
     }
 
     #[test]

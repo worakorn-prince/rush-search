@@ -4,14 +4,14 @@
 #![allow(unused_imports)]
 
 use crate::categories::{SearchFilters, matches_filters};
+use crate::config::HealthConfig;
 use crate::dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
 use crate::engines::{Engine, EngineRegistry, SearchResult};
 use crate::error::AppError;
-use crate::health::CircuitBreaker;
+use crate::health::{CircuitBreaker, CircuitState};
 use crate::ratelimit::TokenBucket;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// Freshness hint for search results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,10 +162,15 @@ pub struct Aggregator {
 }
 
 impl Aggregator {
-    /// Create a new aggregator with the given registry and options.
+    /// Create a new aggregator with the given registry, rate limiter, health
+    /// configuration (circuit-breaker cooldown + failure threshold) and
+    /// default options. Per-request choices are passed to
+    /// [`Aggregator::search_with_options`]; the stored `options` only serve
+    /// the legacy [`Aggregator::search`] entry point.
     pub fn new(
         registry: Arc<EngineRegistry>,
         rate_limiter: Arc<TokenBucket>,
+        health: &HealthConfig,
         options: AggregatorOptions,
     ) -> Self {
         let circuit_breakers = registry
@@ -173,7 +178,7 @@ impl Aggregator {
             .map(|e| {
                 (
                     e.name().to_string(),
-                    CircuitBreaker::from_config(&Default::default()),
+                    CircuitBreaker::from_health_config(health),
                 )
             })
             .collect();
@@ -192,10 +197,11 @@ impl Aggregator {
     pub fn new_with_engine_stats(
         registry: Arc<EngineRegistry>,
         rate_limiter: Arc<TokenBucket>,
+        health: &HealthConfig,
         options: AggregatorOptions,
         engine_stats: Arc<EngineStats>,
     ) -> Self {
-        let mut aggregator = Self::new(registry, rate_limiter, options);
+        let mut aggregator = Self::new(registry, rate_limiter, health, options);
         aggregator.engine_stats = engine_stats;
         aggregator
     }
@@ -205,88 +211,120 @@ impl Aggregator {
         Arc::clone(&self.engine_stats)
     }
 
-    /// Create aggregator with custom circuit breaker cooldown.
+    /// Snapshot of every circuit breaker, sorted by engine name:
+    /// `(engine_name, state, consecutive_failures)`.
+    pub fn circuit_snapshots(&self) -> Vec<(String, CircuitState, u32)> {
+        let mut snapshots: Vec<(String, CircuitState, u32)> = self
+            .circuit_breakers
+            .iter()
+            .map(|(name, breaker)| {
+                let (state, consecutive_failures) = breaker.snapshot();
+                (name.clone(), state, consecutive_failures)
+            })
+            .collect();
+        snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshots
+    }
+
+    /// Create aggregator with custom circuit breaker cooldown (threshold
+    /// kept at the historical default of 3). Prefer [`Aggregator::new`]
+    /// with the real health configuration in production paths.
     pub fn with_cooldown(
         registry: Arc<EngineRegistry>,
         rate_limiter: Arc<TokenBucket>,
         options: AggregatorOptions,
         cooldown_seconds: u64,
     ) -> Self {
-        let mut circuit_breakers = HashMap::new();
-        let cooldown = Duration::from_secs(cooldown_seconds);
-        for engine in registry.iter() {
-            circuit_breakers.insert(engine.name().to_string(), CircuitBreaker::new(cooldown, 3));
-        }
-
-        Self {
-            registry,
-            circuit_breakers,
-            rate_limiter,
-            options,
-            engine_stats: Arc::new(EngineStats::new()),
-        }
+        let health = HealthConfig {
+            engine_cooldown_seconds: cooldown_seconds,
+            engine_failure_threshold: 3,
+        };
+        Self::new(registry, rate_limiter, &health, options)
     }
 
-    /// Main search entry point: fan-out → RRF → dedup → filters → decoy → rescue.
+    /// Search using the options stored at construction time.
+    ///
+    /// Kept for backwards compatibility (research orchestration and tests);
+    /// long-lived servers should prefer [`Aggregator::search_with_options`]
+    /// so per-request choices never become aggregator state.
     pub async fn search(&self, query: &str) -> Result<Vec<SearchResult>, AppError> {
-        // 1. Fan-out to all available engines (respecting circuit breakers)
-        let engines_to_query: Vec<Arc<dyn Engine>> = self
-            .registry
-            .iter()
-            .filter(|e| {
-                self.circuit_breakers
-                    .get(e.name())
-                    .map(|cb| futures::executor::block_on(cb.can_attempt()))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
+        self.search_with_options(query, &self.options).await
+    }
+
+    /// Main search entry point with per-request options:
+    /// fan-out → RRF → dedup → filters → decoy → rescue.
+    ///
+    /// The circuit breakers and rate limiter live on this (long-lived)
+    /// aggregator and therefore persist across requests; `options` only
+    /// governs this single call.
+    pub async fn search_with_options(
+        &self,
+        query: &str,
+        options: &AggregatorOptions,
+    ) -> Result<Vec<SearchResult>, AppError> {
+        // 1. Fan-out to all available engines (respecting circuit breakers).
+        //    Purely async: each `can_attempt` is awaited in turn — no
+        //    blocking executor inside the async runtime.
+        let mut engines_to_query: Vec<Arc<dyn Engine>> = Vec::new();
+        for engine in self.registry.iter() {
+            let allowed = match self.circuit_breakers.get(engine.name()) {
+                Some(breaker) => breaker.can_attempt().await,
+                None => true,
+            };
+            if allowed {
+                engines_to_query.push(Arc::clone(engine));
+            }
+        }
 
         // Rate limit acquire for each engine
         for engine in &engines_to_query {
             self.rate_limiter.acquire(engine.name()).await;
         }
 
-        let primary_results = self.fan_out_and_collect(query, &engines_to_query).await?;
+        let primary_results = self
+            .fan_out_and_collect(query, &engines_to_query, options)
+            .await?;
 
         // 2. Apply RRF fusion
-        let mut fused = Self::apply_rrf(primary_results, self.options.rrf_k);
+        let mut fused = Self::apply_rrf(primary_results, options.rrf_k);
 
         // 3. Deduplicate
-        fused = Self::deduplicate(fused, self.options.dedup_threshold);
+        fused = Self::deduplicate(fused, options.dedup_threshold);
 
         // 4. Apply filters
-        if let Some(filters) = &self.options.filters {
+        if let Some(filters) = &options.filters {
             fused = Self::apply_filters(fused, filters);
         }
 
         // Apply freshness if set in options (overrides filters.freshness)
-        if let Some(freshness) = self.options.freshness {
+        if let Some(freshness) = options.freshness {
             fused = Self::apply_freshness(fused, freshness);
         }
 
         // 5. Decoy detection
-        if self.options.enable_decoy_detection {
+        if options.enable_decoy_detection {
             fused = Self::detect_decoy(fused, query);
         }
 
         // 6. Truncate to max_results
-        fused.truncate(self.options.max_results);
+        fused.truncate(options.max_results);
 
         // 7. Rescue if empty
-        if fused.is_empty() && self.options.rescue_enabled {
-            let rescue_results = self.rescue_if_empty(query, &engines_to_query).await?;
+        if fused.is_empty() && options.rescue_enabled {
+            let rescue_results = self
+                .rescue_if_empty(query, &engines_to_query, options)
+                .await?;
             if !rescue_results.is_empty() {
                 // Merge rescue results and re-apply dedup/filters
                 fused.extend(rescue_results);
-                fused = Self::deduplicate(fused, self.options.dedup_threshold);
-                if let Some(filters) = &self.options.filters {
+                fused = Self::deduplicate(fused, options.dedup_threshold);
+                if let Some(filters) = &options.filters {
                     fused = Self::apply_filters(fused, filters);
                 }
-                if let Some(freshness) = self.options.freshness {
+                if let Some(freshness) = options.freshness {
                     fused = Self::apply_freshness(fused, freshness);
                 }
-                fused.truncate(self.options.max_results);
+                fused.truncate(options.max_results);
             }
         }
 
@@ -298,9 +336,10 @@ impl Aggregator {
         &self,
         query: &str,
         engines: &[Arc<dyn Engine>],
+        options: &AggregatorOptions,
     ) -> Result<Vec<(String, Vec<SearchResult>)>, AppError> {
-        let filters = self.options.filters.as_ref();
-        let max_results = self.options.max_results;
+        let filters = options.filters.as_ref();
+        let max_results = options.max_results;
 
         let mut futures = Vec::new();
         for engine in engines {
@@ -308,19 +347,32 @@ impl Aggregator {
             let query = query.to_string();
             let filters = filters.cloned();
             let cb = self.circuit_breakers.get(engine.name()).cloned();
+            let fallback_cb = cb.clone();
+            let fallback_name = engine.name().to_string();
 
-            futures.push(tokio::spawn(async move {
-                let result = engine.search(&query, max_results, filters.as_ref()).await;
-                (engine.name().to_string(), result, cb)
-            }));
+            futures.push((
+                fallback_name,
+                fallback_cb,
+                tokio::spawn(async move {
+                    let result = engine.search(&query, max_results, filters.as_ref()).await;
+                    (engine.name().to_string(), result, cb)
+                }),
+            ));
         }
 
         let mut ok_results = Vec::new();
-        for fut in futures {
+        for (fallback_name, fallback_cb, fut) in futures {
             let (name, result, cb) = match fut.await {
                 Ok(v) => v,
                 Err(_) => {
-                    // Task join error
+                    // Task join error (engine panicked/was cancelled):
+                    // record a failure so a claimed half-open probe slot is
+                    // always released instead of sticking forever.
+                    self.engine_stats
+                        .record_failure(&fallback_name, "engine task failed");
+                    if let Some(breaker) = fallback_cb {
+                        breaker.record_failure().await;
+                    }
                     continue;
                 }
             };
@@ -497,24 +549,29 @@ impl Aggregator {
         &self,
         query: &str,
         primary_engines: &[Arc<dyn Engine>],
+        options: &AggregatorOptions,
     ) -> Result<Vec<SearchResult>, AppError> {
         let primary_names: std::collections::HashSet<&str> =
             primary_engines.iter().map(|e| e.name()).collect();
 
-        // Find fallback engines (engines in registry but not in primary)
-        let fallback_engines: Vec<Arc<dyn Engine>> = self
-            .registry
-            .iter()
-            .filter(|e| !primary_names.contains(e.name()))
-            .filter(|e| {
-                self.circuit_breakers
-                    .get(e.name())
-                    .map(|cb| futures::executor::block_on(cb.can_attempt()))
-                    .unwrap_or(true)
-            })
-            .take(self.options.rescue_max_engines)
-            .cloned()
-            .collect();
+        // Find fallback engines (engines in registry but not in primary),
+        // awaiting each circuit-breaker decision in turn (purely async).
+        let mut fallback_engines: Vec<Arc<dyn Engine>> = Vec::new();
+        for engine in self.registry.iter() {
+            if fallback_engines.len() >= options.rescue_max_engines {
+                break;
+            }
+            if primary_names.contains(engine.name()) {
+                continue;
+            }
+            let allowed = match self.circuit_breakers.get(engine.name()) {
+                Some(breaker) => breaker.can_attempt().await,
+                None => true,
+            };
+            if allowed {
+                fallback_engines.push(Arc::clone(engine));
+            }
+        }
 
         if fallback_engines.is_empty() {
             return Ok(Vec::new());
@@ -525,7 +582,9 @@ impl Aggregator {
             self.rate_limiter.acquire(engine.name()).await;
         }
 
-        let rescue_results = self.fan_out_and_collect(query, &fallback_engines).await?;
+        let rescue_results = self
+            .fan_out_and_collect(query, &fallback_engines, options)
+            .await?;
 
         // Flatten and return
         Ok(rescue_results
@@ -543,7 +602,6 @@ mod tests {
     use crate::health::CircuitBreaker;
     use crate::ratelimit::TokenBucket;
     use std::sync::Arc;
-    use std::time::Duration;
 
     // Re-use FakeEngine from engines::mod.rs tests
     struct FakeEngine {
@@ -665,12 +723,24 @@ mod tests {
         Arc::new(registry)
     }
 
+    fn test_health() -> HealthConfig {
+        HealthConfig {
+            engine_cooldown_seconds: 300,
+            engine_failure_threshold: 3,
+        }
+    }
+
     fn make_aggregator(
         registry: Arc<EngineRegistry>,
         options: Option<AggregatorOptions>,
     ) -> Aggregator {
         let rate_limiter = Arc::new(TokenBucket::new(1000));
-        Aggregator::new(registry, rate_limiter, options.unwrap_or_default())
+        Aggregator::new(
+            registry,
+            rate_limiter,
+            &test_health(),
+            options.unwrap_or_default(),
+        )
     }
 
     #[tokio::test]
@@ -933,7 +1003,12 @@ mod tests {
         let registry = Arc::new(registry);
 
         let rate_limiter = Arc::new(TokenBucket::new(1000));
-        let mut agg = Aggregator::new(registry, rate_limiter, AggregatorOptions::default());
+        let mut agg = Aggregator::new(
+            registry,
+            rate_limiter,
+            &test_health(),
+            AggregatorOptions::default(),
+        );
 
         // Manually open circuit breaker for "bad"
         if let Some(cb) = agg.circuit_breakers.get_mut("bad") {
@@ -978,7 +1053,12 @@ mod tests {
         };
 
         // Create aggregator with full registry (includes fallback)
-        let agg = Aggregator::new(Arc::new(full_registry), rate_limiter, options);
+        let agg = Aggregator::new(
+            Arc::new(full_registry),
+            rate_limiter,
+            &test_health(),
+            options,
+        );
 
         // Test that when primary engines return empty, rescue finds fallback
         // Note: current architecture queries ALL engines in primary fan-out
@@ -1005,7 +1085,7 @@ mod tests {
             rescue_enabled: false,
             ..Default::default()
         };
-        let agg = Aggregator::new(registry, rate_limiter, options);
+        let agg = Aggregator::new(registry, rate_limiter, &test_health(), options);
 
         let results = agg.search("test").await.unwrap();
 
@@ -1104,6 +1184,7 @@ mod tests {
         let agg = Aggregator::new_with_engine_stats(
             registry,
             rate_limiter,
+            &test_health(),
             AggregatorOptions::default(),
             Arc::clone(&stats),
         );
@@ -1130,5 +1211,59 @@ mod tests {
         let empty = stats.get("empty").expect("empty recorded");
         assert_eq!(empty.successes, 1);
         assert_eq!(empty.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn test_same_aggregator_skips_open_engine_on_second_search() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("good", 2)),
+            Arc::new(FakeEngine::failing("bad")),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let rate_limiter = Arc::new(TokenBucket::new(1000));
+        let health = HealthConfig {
+            engine_cooldown_seconds: 300,
+            engine_failure_threshold: 1,
+        };
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            rate_limiter,
+            &health,
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        let first = agg.search("test query").await.unwrap();
+        let first_engines: Vec<&str> = first.iter().map(|r| r.engine.as_str()).collect();
+        assert!(first_engines.contains(&"good"), "first: {first_engines:?}");
+        assert!(!first_engines.contains(&"bad"), "first: {first_engines:?}");
+        assert_eq!(stats.get("bad").expect("bad recorded").failures, 1);
+
+        let snapshots = agg.circuit_snapshots();
+        let bad = snapshots
+            .iter()
+            .find(|(name, _, _)| name == "bad")
+            .expect("bad breaker snapshot");
+        assert_eq!(bad.1, CircuitState::Open);
+        assert_eq!(bad.2, 1);
+
+        let second = agg
+            .search_with_options("test query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        let second_engines: Vec<&str> = second.iter().map(|r| r.engine.as_str()).collect();
+        assert!(
+            second_engines.contains(&"good"),
+            "second: {second_engines:?}"
+        );
+        assert!(
+            !second_engines.contains(&"bad"),
+            "open circuit must skip bad without a new aggregator: {second_engines:?}"
+        );
+        assert_eq!(
+            stats.get("bad").expect("bad recorded").failures,
+            1,
+            "bad must not be queried again while its circuit is open"
+        );
     }
 }

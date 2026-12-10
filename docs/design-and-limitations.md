@@ -42,8 +42,17 @@ In pipeline terms:
   rate limiter (global + per-engine).
 - RRF fusion, near-duplicate removal, and category/domain/text/freshness
   filtering.
-- Circuit breaker per engine; failed engines are skipped until their cooldown
-  expires, and fallback engines rescue empty result sets.
+- Circuit breaker per engine, held by the server's single long-lived
+  aggregator so its state (and the rate limiter's) persists across requests:
+  after `health.engine_failure_threshold` consecutive failures (default 3,
+  `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD`, clamped to at least 1) an engine's
+  circuit opens and the engine is skipped until the cooldown
+  (`health.engine_cooldown_seconds`, default 300,
+  `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`) expires. At that point exactly one
+  parallel request claims the half-open probe slot — every other concurrent
+  request is refused for that engine until the probe records a success
+  (circuit closes) or a failure (circuit re-opens). Fallback engines rescue
+  empty result sets.
 
 ## Fetch pipeline
 
@@ -160,7 +169,7 @@ Then open `http://127.0.0.1:7878` in a browser.
 | Path | Method | Description |
 |------|--------|-------------|
 | `/` | GET | HTML dashboard with version, uptime, cache stats, and per-engine success/failure counters. |
-| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error}` (`last_error` is `null` until an engine fails). |
+| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error, circuit_state, consecutive_failures}` (`last_error` is `null` until an engine fails; `circuit_state` is `closed`/`open`/`half_open` from the live aggregator). |
 | `/api/config` | GET | JSON: redacted configuration (no secrets/tokens/keys). |
 | `/healthz` | GET | Plain text `ok` with HTTP 200. Always open, even when a token is set. |
 

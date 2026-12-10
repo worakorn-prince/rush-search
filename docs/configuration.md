@@ -31,6 +31,7 @@ or edit any line whose built-in default you want to keep.
 The table below covers every variable in the current `.env.example`
 template, plus the supported variables that have built-in defaults but are
 not currently present in the template (`RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`,
+`RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD`,
 `RUSH_SEARCH_GITHUB_TOKEN`, `RUSH_SEARCH_BROWSER_HEADLESS`,
 `RUSH_SEARCH_BROWSER_POOL_SIZE`, `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS`,
 `RUSH_SEARCH_CROSSREF_BASE_URL`, `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL`,
@@ -46,7 +47,8 @@ two differ.
 | `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
 | `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. The `.env.example` template sets `duckduckgo` instead. |
-| `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
 | `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
@@ -100,8 +102,9 @@ two differ.
 - **Admin page**: disabled by default and loopback-only. Authentication is
   off by default; set `RUSH_SEARCH_ADMIN_TOKEN` to require the token header
   described above on every route except `GET /healthz`. `/api/status`
-  reports per-engine `successes`/`failures`/`last_error` counters — see
-  [Admin page](design-and-limitations.md#admin-page).
+  reports per-engine `successes`/`failures`/`last_error` counters plus the
+  live circuit-breaker state (`circuit_state` and `consecutive_failures`)
+  — see [Admin page](design-and-limitations.md#admin-page).
 - **Paper graph**: `paper_graph` looks up citations on OpenAlex first
   (base URL `RUSH_SEARCH_OPENALEX_BASE_URL`, default
   `https://api.openalex.org`). When OpenAlex cannot resolve the root work,

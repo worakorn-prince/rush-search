@@ -4,7 +4,7 @@
 //! The module never fails the whole batch because a single page could not be
 //! fetched: each item carries either a page or a short error message.
 
-use crate::aggregator::Aggregator;
+use crate::aggregator::{Aggregator, AggregatorOptions};
 use crate::error::AppError;
 use crate::fetcher::{FetchedPage, Fetcher};
 use crate::formatting::{OutputFormat, estimate_tokens};
@@ -58,6 +58,29 @@ pub async fn research(
     options: &ResearchOptions,
 ) -> Result<Vec<ResearchItem>, AppError> {
     let results = aggregator.search(query).await?;
+    research_from_results(results, fetcher, options).await
+}
+
+/// Like [`research`], but the underlying search uses the given per-request
+/// [`AggregatorOptions`] on the shared (long-lived) aggregator.
+pub async fn research_with_search_options(
+    aggregator: &Aggregator,
+    fetcher: &Fetcher,
+    query: &str,
+    options: &ResearchOptions,
+    search_options: &AggregatorOptions,
+) -> Result<Vec<ResearchItem>, AppError> {
+    let results = aggregator
+        .search_with_options(query, search_options)
+        .await?;
+    research_from_results(results, fetcher, options).await
+}
+
+async fn research_from_results(
+    results: Vec<crate::engines::SearchResult>,
+    fetcher: &Fetcher,
+    options: &ResearchOptions,
+) -> Result<Vec<ResearchItem>, AppError> {
     let limited: Vec<_> = results.into_iter().take(options.max_pages).collect();
     if limited.is_empty() {
         return Ok(Vec::new());
@@ -192,7 +215,7 @@ mod tests {
     use crate::aggregator::AggregatorOptions;
     use crate::cache::Cache;
     use crate::categories::{SearchCategory, SearchFilters};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, HealthConfig};
     use crate::engines::{Engine, EngineRegistry, SearchResult};
     use crate::ratelimit::TokenBucket;
     use futures::future::BoxFuture;
@@ -314,7 +337,11 @@ mod tests {
             max_results,
             ..Default::default()
         };
-        Aggregator::new(Arc::new(registry), rate_limiter, options)
+        let health = HealthConfig {
+            engine_cooldown_seconds: 300,
+            engine_failure_threshold: 3,
+        };
+        Aggregator::new(Arc::new(registry), rate_limiter, &health, options)
     }
 
     #[tokio::test]

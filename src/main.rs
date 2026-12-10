@@ -3,11 +3,12 @@
 //! Optionally serves a loopback-only admin HTTP page.
 
 use clap::{Parser, Subcommand};
-use rush_search::admin::{parse_admin_bind, start_admin_with_engine_stats};
+use rush_search::AppServer;
+use rush_search::admin::{parse_admin_bind, start_admin_with_aggregator};
 use rush_search::aggregator::EngineStats;
 use rush_search::cache::Cache;
 use rush_search::config::{AppConfig, resolve_log_level};
-use rush_search::serve_stdio_with_engine_stats;
+use rush_search::server::serve_stdio_with_server;
 use std::io;
 use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -79,17 +80,29 @@ async fn main() {
     // Shared with the MCP server below so /api/status reports live counters.
     let engine_stats = Arc::new(EngineStats::new());
 
+    // Build the MCP server first so the admin page can share its live
+    // aggregator (circuit-breaker states) instead of a fresh one.
+    let server = match AppServer::new_with_engine_stats(config.clone(), Arc::clone(&engine_stats)) {
+        Ok(server) => server,
+        Err(e) => {
+            tracing::error!("rush-search server error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let aggregator = server.aggregator();
+
     // --- Admin HTTP page (loopback-only, disabled by default) ---
     if config.admin.enabled {
         match parse_admin_bind(&config.admin.bind) {
             Ok(bind) => match Cache::new(&config) {
                 Ok(cache) => {
                     let cache = Arc::new(cache);
-                    match start_admin_with_engine_stats(
+                    match start_admin_with_aggregator(
                         config.clone(),
                         cache,
                         bind,
                         Arc::clone(&engine_stats),
+                        Arc::clone(&aggregator),
                     )
                     .await
                     {
@@ -125,7 +138,7 @@ async fn main() {
         }
     }
 
-    if let Err(e) = serve_stdio_with_engine_stats(config, engine_stats).await {
+    if let Err(e) = serve_stdio_with_server(server).await {
         tracing::error!("rush-search server error: {e}");
         std::process::exit(1);
     }

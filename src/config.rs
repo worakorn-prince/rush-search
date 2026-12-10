@@ -45,10 +45,11 @@ pub struct EnginesConfig {
     pub fallback_engines: Vec<String>,
 }
 
-/// Health settings (engine circuit breaker cooldown).
+/// Health settings (engine circuit breaker cooldown and failure threshold).
 #[derive(Debug, Clone, Deserialize)]
 pub struct HealthConfig {
     pub engine_cooldown_seconds: u64,
+    pub engine_failure_threshold: u32,
 }
 
 /// Network settings.
@@ -167,6 +168,7 @@ impl Default for AppConfig {
             },
             health: HealthConfig {
                 engine_cooldown_seconds: 300,
+                engine_failure_threshold: 3,
             },
             network: NetworkConfig {
                 request_timeout_seconds: 30,
@@ -266,6 +268,12 @@ impl AppConfig {
             config.health.engine_cooldown_seconds = v.parse().map_err(|e| {
                 AppError::ConfigError(format!("invalid RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS: {e}"))
             })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD") {
+            let parsed: u32 = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD: {e}"))
+            })?;
+            config.health.engine_failure_threshold = parsed.max(1);
         }
 
         // --- Network ---
@@ -491,6 +499,7 @@ mod tests {
             vec!["duckduckgo", "bing", "mojeek"]
         );
         assert_eq!(config.health.engine_cooldown_seconds, 300);
+        assert_eq!(config.health.engine_failure_threshold, 3);
         assert_eq!(config.network.request_timeout_seconds, 30);
         assert_eq!(config.network.user_agent, "rush-search/0.1.0");
         assert_eq!(config.network.max_concurrent_fetch, 8);
@@ -641,6 +650,38 @@ mod tests {
         match result.err().unwrap() {
             AppError::ConfigError(msg) => {
                 assert!(msg.contains("RUSH_SEARCH_CACHE_TTL_SECONDS"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_engine_failure_threshold_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD", "5")]).into_iter(),
+        )
+        .expect("threshold override should load");
+        assert_eq!(config.health.engine_failure_threshold, 5);
+    }
+
+    #[test]
+    fn test_engine_failure_threshold_zero_is_clamped_to_one() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD", "0")]).into_iter(),
+        )
+        .expect("zero threshold should load clamped");
+        assert_eq!(config.health.engine_failure_threshold, 1);
+    }
+
+    #[test]
+    fn test_engine_failure_threshold_invalid_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD", "many")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD"));
             }
             other => panic!("expected ConfigError, got {other:?}"),
         }

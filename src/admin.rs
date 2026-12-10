@@ -8,12 +8,12 @@
 //! `Authorization: Bearer` or `X-Admin-Token` header; without a configured
 //! token the original loopback-only, no-authentication behaviour is kept.
 
-use crate::aggregator::{EngineStat, EngineStats};
+use crate::aggregator::{Aggregator, EngineStat, EngineStats};
 use crate::cache::Cache;
 use crate::config::AppConfig;
 use crate::error::AppError;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +29,11 @@ pub struct AdminState {
     pub cache: Arc<Cache>,
     pub started_at: Instant,
     pub engine_stats: Arc<EngineStats>,
+    /// Live aggregator whose circuit-breaker snapshots back the
+    /// `circuit_state`/`consecutive_failures` fields. `None` (the default
+    /// for the older constructors) reports every engine as `closed` with
+    /// zero consecutive failures.
+    pub aggregator: Option<Arc<Aggregator>>,
 }
 
 /// Parsed HTTP response.
@@ -135,7 +140,42 @@ fn merged_engine_stats(state: &AdminState) -> Vec<EngineStat> {
             merged.push(stat);
         }
     }
+    if let Some(aggregator) = &state.aggregator {
+        for (name, _, _) in aggregator.circuit_snapshots() {
+            if seen.insert(name.clone()) {
+                merged.push(EngineStat {
+                    name,
+                    successes: 0,
+                    failures: 0,
+                    last_error: None,
+                });
+            }
+        }
+    }
     merged
+}
+
+/// Circuit snapshot lookup by engine name: `(state_label, consecutive_failures)`.
+/// Engines without a wired aggregator (or without a breaker) report
+/// `("closed", 0)`.
+fn circuit_map(state: &AdminState) -> HashMap<String, (String, u32)> {
+    let mut map: HashMap<String, (String, u32)> = HashMap::new();
+    if let Some(aggregator) = &state.aggregator {
+        for (name, circuit_state, consecutive_failures) in aggregator.circuit_snapshots() {
+            map.insert(
+                name,
+                (circuit_state.as_str().to_string(), consecutive_failures),
+            );
+        }
+    }
+    map
+}
+
+fn circuit_for(circuits: &HashMap<String, (String, u32)>, name: &str) -> (String, u32) {
+    circuits
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| ("closed".to_string(), 0))
 }
 
 fn escape_html(text: &str) -> String {
@@ -255,6 +295,7 @@ pub fn render_dashboard(state: &AdminState) -> String {
         Err(_) => (0, 0, 0),
     };
 
+    let circuits = circuit_map(state);
     let engines_html: String = engine_stats
         .iter()
         .map(|stat| {
@@ -262,11 +303,14 @@ pub fn render_dashboard(state: &AdminState) -> String {
                 Some(message) => format!(" · last_error: {}", escape_html(message)),
                 None => String::new(),
             };
+            let (circuit_state, consecutive_failures) = circuit_for(&circuits, &stat.name);
             format!(
-                "<li>{} — successes: {}, failures: {}{}</li>",
+                "<li>{} — successes: {}, failures: {}, circuit: {} (consecutive failures: {}){}</li>",
                 escape_html(&stat.name),
                 stat.successes,
                 stat.failures,
+                escape_html(&circuit_state),
+                consecutive_failures,
                 last_error
             )
         })
@@ -408,14 +452,18 @@ pub fn handle_request_with_headers(
                 Ok(s) => (s.page_count, s.search_count, s.total_size_bytes),
                 Err(_) => (0, 0, 0),
             };
+            let circuits = circuit_map(state);
             let engines: Vec<Value> = merged_engine_stats(state)
                 .iter()
                 .map(|stat| {
+                    let (circuit_state, consecutive_failures) = circuit_for(&circuits, &stat.name);
                     serde_json::json!({
                         "name": stat.name,
                         "successes": stat.successes,
                         "failures": stat.failures,
                         "last_error": stat.last_error,
+                        "circuit_state": circuit_state,
+                        "consecutive_failures": consecutive_failures,
                     })
                 })
                 .collect();
@@ -476,6 +524,29 @@ pub async fn start_admin_with_engine_stats(
     bind: std::net::SocketAddr,
     engine_stats: Arc<EngineStats>,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), AppError> {
+    start_admin_inner(config, cache, bind, engine_stats, None).await
+}
+
+/// Accept loop like [`start_admin_with_engine_stats`], additionally wired
+/// to the live aggregator so `/api/status` and the dashboard report each
+/// engine's circuit-breaker state.
+pub async fn start_admin_with_aggregator(
+    config: AppConfig,
+    cache: Arc<Cache>,
+    bind: std::net::SocketAddr,
+    engine_stats: Arc<EngineStats>,
+    aggregator: Arc<Aggregator>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), AppError> {
+    start_admin_inner(config, cache, bind, engine_stats, Some(aggregator)).await
+}
+
+async fn start_admin_inner(
+    config: AppConfig,
+    cache: Arc<Cache>,
+    bind: std::net::SocketAddr,
+    engine_stats: Arc<EngineStats>,
+    aggregator: Option<Arc<Aggregator>>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), AppError> {
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| AppError::ConfigError(format!("failed to bind admin address {bind}: {e}")))?;
@@ -497,11 +568,13 @@ pub async fn start_admin_with_engine_stats(
             let config = config.clone();
             let cache = Arc::clone(&cache);
             let engine_stats = Arc::clone(&engine_stats);
+            let aggregator = aggregator.clone();
             let started_at = started_at;
 
             tokio::spawn(async move {
                 if let Err(e) =
-                    handle_connection(stream, &config, cache, engine_stats, started_at).await
+                    handle_connection(stream, &config, cache, engine_stats, aggregator, started_at)
+                        .await
                 {
                     tracing::warn!(error = %e, "admin connection error");
                 }
@@ -517,6 +590,7 @@ async fn handle_connection(
     config: &AppConfig,
     cache: Arc<Cache>,
     engine_stats: Arc<EngineStats>,
+    aggregator: Option<Arc<Aggregator>>,
     started_at: Instant,
 ) -> Result<(), AppError> {
     let mut buf = Vec::with_capacity(MAX_REQUEST_BYTES);
@@ -616,6 +690,7 @@ async fn handle_connection(
         cache,
         started_at,
         engine_stats,
+        aggregator,
     };
 
     let resp = handle_request_with_headers(method, path, &state, &headers);
@@ -648,6 +723,7 @@ mod tests {
             cache,
             started_at: Instant::now(),
             engine_stats: Arc::new(EngineStats::new()),
+            aggregator: None,
         }
     }
 
@@ -1110,5 +1186,131 @@ mod tests {
             .expect("bing entry");
         assert_eq!(bing.get("failures").and_then(Value::as_u64), Some(1));
         assert_eq!(bing.get("last_error").and_then(Value::as_str), Some("boom"));
+    }
+
+    #[test]
+    fn test_api_status_includes_circuit_state_defaults() {
+        let state = test_state();
+        let resp = handle_request("GET", "/api/status", &state);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_str(&resp.body).unwrap();
+        let engines = v
+            .get("engines")
+            .and_then(Value::as_array)
+            .expect("engines array");
+        assert!(!engines.is_empty());
+        for engine in engines {
+            assert_eq!(
+                engine.get("circuit_state").and_then(Value::as_str),
+                Some("closed"),
+                "engine {engine:?}"
+            );
+            assert_eq!(
+                engine.get("consecutive_failures").and_then(Value::as_u64),
+                Some(0),
+                "engine {engine:?}"
+            );
+        }
+        let html = render_dashboard(&state);
+        assert!(html.contains("circuit: closed"), "html: {html}");
+    }
+
+    #[tokio::test]
+    async fn test_api_status_reports_open_circuit_from_live_aggregator() {
+        use crate::aggregator::AggregatorOptions;
+        use crate::categories::{SearchCategory, SearchFilters};
+        use crate::config::HealthConfig;
+        use crate::engines::{Engine, EngineRegistry, SearchResult};
+        use crate::ratelimit::TokenBucket;
+        use futures::future::BoxFuture;
+
+        struct FailingEngine;
+
+        impl Engine for FailingEngine {
+            fn name(&self) -> &str {
+                "bad"
+            }
+
+            fn categories(&self) -> Vec<SearchCategory> {
+                vec![SearchCategory::Web]
+            }
+
+            fn description(&self) -> &str {
+                "offline failing engine for admin circuit test"
+            }
+
+            fn build_url(
+                &self,
+                query: &str,
+                _max_results: usize,
+                _filters: Option<&SearchFilters>,
+            ) -> String {
+                format!("https://fake.test/?q={query}")
+            }
+
+            fn parse(&self, _html: &str) -> Vec<SearchResult> {
+                Vec::new()
+            }
+
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _max_results: usize,
+                _filters: Option<&'a SearchFilters>,
+            ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
+                Box::pin(async move {
+                    Err(AppError::EngineError {
+                        engine: "bad".to_string(),
+                        message: "boom".to_string(),
+                    })
+                })
+            }
+        }
+
+        let mut registry = EngineRegistry::new();
+        registry.register(Arc::new(FailingEngine));
+        let stats = Arc::new(EngineStats::new());
+        let health = HealthConfig {
+            engine_cooldown_seconds: 300,
+            engine_failure_threshold: 1,
+        };
+        let aggregator = Arc::new(Aggregator::new_with_engine_stats(
+            Arc::new(registry),
+            Arc::new(TokenBucket::new(1000)),
+            &health,
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        ));
+
+        let results = aggregator.search("test query").await.unwrap();
+        assert!(results.is_empty());
+
+        let mut state = test_state();
+        state.engine_stats = Arc::clone(&stats);
+        state.aggregator = Some(Arc::clone(&aggregator));
+
+        let resp = handle_request("GET", "/api/status", &state);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_str(&resp.body).unwrap();
+        let engines = v
+            .get("engines")
+            .and_then(Value::as_array)
+            .expect("engines array");
+        let bad = engines
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some("bad"))
+            .expect("bad entry");
+        assert_eq!(
+            bad.get("circuit_state").and_then(Value::as_str),
+            Some("open")
+        );
+        assert_eq!(
+            bad.get("consecutive_failures").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(bad.get("failures").and_then(Value::as_u64), Some(1));
+
+        let html = render_dashboard(&state);
+        assert!(html.contains("circuit: open"), "html: {html}");
     }
 }
