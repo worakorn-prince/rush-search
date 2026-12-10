@@ -5,6 +5,11 @@
 [← Back to README](../README.md) · [Getting started](getting-started.md) ·
 [Configuration](configuration.md)
 
+> Distribution/install (prebuilt binaries, `npx rush-search`,
+> `cargo install rush-search`) is documented in
+> [Getting started](getting-started.md#prebuilt-binaries--package-managers);
+> this page covers design and limitations only.
+
 ## Architecture overview
 
 ```
@@ -54,14 +59,35 @@ In pipeline terms:
   blocked even when private hosts are allowed; metadata **domains**
   (`metadata.google.internal`, `metadata.azure.com`, …) are blocked only while
   `allow_private_hosts` is `false`.
+- **DNS pinning** (`src/httpfetch.rs`, `resolve_client_for`): for domain
+  hosts, the name is resolved first and *every* resolved IP must pass the
+  SSRF guard (fail closed — an empty resolution is an error). The request
+  is then pinned to the first resolved IP through a reqwest client bound
+  with `.resolve(host, addr)`, cached per host+port+IP for 300 s
+  (`PINNED_CLIENT_TTL_SECONDS`), so the system resolver is not consulted
+  again for that hop. This is the DNS-rebinding mitigation for HTTP paths;
+  the external-browser path below is exempt.
 - **Redirects**: the HTTP client never auto-follows. Every hop (up to 5) is
   validated by the SSRF guard *before* the request is sent, including
-  `301/302/303/307/308` and relative `Location` values.
+  `301/302/303/307/308` and relative `Location` values. `authorization` and
+  `cookie` headers are dropped when a redirect crosses to another host/port.
+- **Fetch caps** (`collect_capped` in `src/httpfetch.rs`): response bodies
+  are streamed chunk-by-chunk and aborted the moment they exceed a byte
+  ceiling, instead of being buffered whole. `fetch_text` caps at
+  `max_content_chars × 4` bytes (minimum 1 MiB); the raw page fetch behind
+  `fetch`/`fetch_batch` caps at `max_content_chars × 8` bytes (minimum
+  64 KiB, `src/fetcher.rs`); `fetch_bytes`/`fetch_text_with_type` use the
+  caller-supplied cap.
 - **Browser fallback** (`src/browser.rs`, off by default): when enabled and
   a Chromium-compatible browser is found, JavaScript pages are rendered by
-  launching the external browser. The browser follows redirects itself, so
-  the SSRF guard can only inspect the *initial* URL before launch — enable
-  this backend only for trusted URL sources.
+  launching the external browser — automatically for HTML that extracts to
+  under 200 characters, or as the primary result when a call passes
+  `force_browser: true` (`fetch`/`fetch_batch`; forced calls skip the cache
+  and fall back to the HTTP result when the browser is unavailable or the
+  render fails). Concurrent renders are bounded by a semaphore sized to
+  `browser.pool_size`, clamped to 1..=8. The browser follows redirects
+  itself, so the SSRF guard can only inspect the *initial* URL before
+  launch — enable this backend only for trusted URL sources.
 - **Reader-mode** (`src/reader.rs`): selects the main container
   (`main`, `article`, `[role=main]`, `#content`, `.post-content`, …), removes
   noise subtrees by tag, ARIA `role` and class token (ads, sidebar, widget,
@@ -75,11 +101,39 @@ In pipeline terms:
 ## Cache
 
 - SQLite via bundled `rusqlite`, WAL journal mode, FTS5 index for page content
-  kept in sync by triggers.
+  kept in sync by triggers. The async cache wrappers run the blocking calls
+  via `spawn_blocking`, but the single shared connection behind a `Mutex`
+  can still serialize SQLite access (see Known limitations).
+- Thai text is indexed word-segmented: `content_seg`/`title_seg` columns
+  hold the output of the in-module maximal-munch segmenter (dictionary
+  ported from `thai-fts`, `src/thai.rs`), and a `loose` column holds the
+  tone-stripped form. Queries segment Thai chunks into ordered FTS5
+  phrases and fall back to the loose column when a strict search finds
+  nothing (`src/cache.rs`, `src/cache_search.rs`).
 - Page rows are UPSERTed (stable rowid, no FTS drift); the FTS index is
   rebuilt once at startup to heal older databases.
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
   store is LRU-evicted to `cache_max_size_mb` (default 500 MB) after writes.
+
+## Ask & paper graph
+
+- **Ask reranking** (`src/server.rs`, `src/agent.rs`): `ask` fetches a
+  candidate pool of up to 3× `max_results` pages (bounded by the search
+  ceiling of 10), ranks them by query relevance — title hits outweigh
+  content hits, with Thai-aware tokenization — and summarizes only the top
+  `max_results`, so citation `[1]` is the most relevant source, not merely
+  the first search hit. The CLI backends run tool-less
+  (`claude --tools "" --disallowedTools mcp__*`; `codex exec --sandbox
+  read-only --ephemeral`), the prompt tells the model to treat web content
+  as untrusted evidence, and a timed-out CLI process is killed
+  (`kill_on_drop` plus an explicit kill/reap on timeout).
+- **Paper graph fallback** (`src/paper_graph.rs`): OpenAlex is primary.
+  When it cannot resolve the root work, Crossref answers instead (by DOI
+  via `/works/<doi>`, or by title text), reported as `source: "crossref"`
+  with a warning. When a references/citations side comes back empty from
+  OpenAlex, Semantic Scholar fills it; sides that stay empty keep their
+  original warnings. Fallback requests run under their own timeout so a
+  hanging fallback source cannot stall the whole call.
 
 ## Admin page
 
@@ -115,22 +169,28 @@ All responses include `Cache-Control: no-store` and `X-Content-Type-Options: nos
 See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
 `RUSH_SEARCH_ADMIN_BIND`, and `RUSH_SEARCH_ADMIN_TOKEN`.
 
-## Known limitations (MVP)
+## Known limitations
 
 - **Browser fallback is off by default, and its SSRF check covers only the
   initial URL**: JavaScript rendering requires
   `RUSH_SEARCH_BROWSER_ENABLED=true` plus a Chromium/Chrome/Edge binary on
   the host. The external browser follows redirects itself, so the SSRF
   guard inspects only the initial URL before launch — enable this backend
-  only for trusted URL sources.
-- **S7 — synchronous cache in async paths**: `rusqlite` is synchronous and
-  shared behind a `Mutex`; cache access can serialize under heavy concurrent
-  load. Planned: `spawn_blocking` or a dedicated connection pool in a later
-  phase.
-- **N2 — DNS rebinding**: the SSRF guard validates URLs (and literal IPs), but
-  hostnames are not re-resolved and pinned between the check and the request,
-  so a DNS-rebinding attacker with a cooperating resolver could still reach an
-  internal address. Mitigation is planned for a later phase.
+  only for trusted URL sources. This applies to the automatic fallback and
+  to forced renders (`force_browser: true`) alike.
+- **S7 — synchronous cache behind a shared connection**: `rusqlite` is
+  synchronous with a single connection shared behind a `Mutex`. The async
+  wrappers now run the blocking calls via `spawn_blocking`
+  (`src/cache.rs`), so the async runtime is no longer blocked, but SQLite
+  access itself can still serialize under heavy concurrent load. Planned:
+  a dedicated connection pool in a later phase.
+- **DNS rebinding — mitigated on HTTP paths, exempt in the browser path**:
+  HTTP fetches resolve each hostname, validate *every* resolved IP
+  fail-closed, and pin the request to a resolved IP for that hop (pinned
+  clients are cached for 300 s, then re-resolved), so the validated
+  address and the connected address are the same. The external-browser
+  fallback/forced rendering is the exception: the browser resolves names
+  and follows redirects itself, so only the initial URL is checked.
 - **Admin page has no authentication by default**: it is loopback-only and
   disabled by default; anyone who can reach the loopback interface can read
   the (redacted) status/config endpoints. Setting
@@ -146,8 +206,9 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   timed-out CLI process is killed rather than left running.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files; scanned PDFs without a text layer are OCR'd only when
-  the external `pdftoppm` and `tesseract` tools are installed (first pages
-  only), and otherwise return the usual "no extractable text" error.
+  the external `pdftoppm` and `tesseract` tools are installed, and then
+  only the first 3 pages (`OCR_MAX_PAGES` in `src/documents.rs`). Without
+  them, such PDFs return the usual "no extractable text" error.
 - **Thai cache search is word-segmented**: contiguous Thai text is segmented
   into words at index time (in-module dictionary ported from `thai-fts`) and
   queries are matched as ordered phrases; if a strict search finds nothing, a
@@ -156,7 +217,10 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   files that pass the SSRF guard and streams them to a temporary `.part`
   file in the configured download directory (aborting past the size cap),
   then renames it into place. With `resume: true`, an interrupted transfer
-  is continued from the existing `.part` file via HTTP range requests.
+  is continued from the existing `.part` file via HTTP range requests. The
+  `.part` file is kept after a failure only when `resume: true` (and no
+  final file exists); a failed transfer without resume deletes it, and the
+  default always starts the `.part` file over.
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex

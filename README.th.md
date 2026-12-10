@@ -13,7 +13,16 @@ content of pages, and caches results locally. It currently exposes 14 tools
 backed by 11 engines: duckduckgo, bing, mojeek, wikipedia, arxiv, crossref,
 openalex, pubmed, github, semanticscholar, and gdelt.
 
-## Features (MVP)
+## จุดเด่น
+
+- **ค้นหา keyless 11 engines** — fan-out พร้อมกันและ fuse ด้วย RRF ไม่ต้องใช้ API key
+- **Fetch เชิงลึกแบบมีการ์ด** — SSRF guard พร้อม DNS validation/pinning, redirect แบบตรวจทุก hop, อ่าน body แบบ stream พร้อมเพดานขนาด และ browser fallback ทางเลือก (หรือบังคับด้วย `force_browser`) สำหรับหน้า JavaScript
+- **ค้นหาแคชภาษาไทยแบบแบ่งคำ** — ข้อความไทยที่แคชไว้ถูก segment เป็นคำตั้งแต่ตอน index และจับคู่แบบ ordered phrase พร้อม fallback แบบ tone-insensitive เมื่อวรรณยุกต์ในคำค้นผิด
+- **เครื่องมือวิจัย** — `paper_graph` สร้างกราฟอ้างอิง (OpenAlex เป็นหลัก, Crossref/Semantic Scholar เป็น fallback) และ `ask` ที่ rerank candidate pool ขนาด 3 เท่าตามความเกี่ยวเนื่องกับคำค้นก่อนสรุปพร้อมอ้างอิง
+- **ปลอดภัยโดยค่าเริ่มต้น** — ตรวจช่วง IP ของ SSRF ทุก hop (รวมที่อยู่แบบ 6to4/NAT64), ติดตั้งผ่าน npm แบบตรวจ checksum, และ CLI backend ของ `ask` ทำงานแบบ tool-less และถูก kill เมื่อหมดเวลา
+- **ติดตั้งครั้งเดียวใช้ทุก harness** — ลงทะเบียนกับ OpenCode, Claude Code, Codex หรือ MCP client อื่น ๆ ผ่าน agent prompt, bootstrap กดครั้งเดียว, npm (`npx rush-search`), Cargo หรือไฟล์ prebuilt (รวม macOS Intel)
+
+## Features
 
 - **Search**: concurrent fan-out to DuckDuckGo, Bing and Mojeek (web),
   Wikipedia (reference), arXiv, Crossref, OpenAlex, PubMed and Semantic
@@ -21,12 +30,29 @@ openalex, pubmed, github, semanticscholar, and gdelt.
   Rank Fusion (RRF), deduplicated,
   filtered, and attributed per engine. Circuit breaker + fallback-engine rescue
   when a primary engine fails.
-- **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
-  reader-mode extraction, content hashing and SQLite caching.
-- **Fetch batch**: concurrent multi-URL fetch (max 50 URLs).
+- **Fetch**: single-URL fetch with an SSRF guard (DNS-resolved IPs are
+  validated fail-closed and pinned per hop), manual redirect validation,
+  capped streaming reads, reader-mode extraction, content hashing and
+  SQLite caching. Pass `force_browser: true` to prefer the browser render
+  when the (off-by-default) browser backend is enabled; the browser
+  fallback also renders automatically for HTML that extracts to under 200
+  characters.
+- **Fetch batch**: concurrent multi-URL fetch (max 50 URLs, bounded by
+  `max_concurrent_fetch`); `force_browser` applies per URL.
 - **Research**: search + fetch the top results' full content in one call.
 - **Ask**: concise summary with source citations, via the configured agent
-  backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`; off by default).
+  backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`; off by
+  default). Fetches a candidate pool of up to 3× `max_results` pages
+  (at most 10), re-ranks them by query relevance (title matches outweigh
+  content matches; Thai-aware tokenization), then summarizes the top ones.
+- **Downloads**: SSRF-guarded streaming download into `RUSH_SEARCH_DOWNLOAD_DIR`
+  via a temporary `.part` file (renamed into place, never overwriting);
+  `resume: true` continues an interrupted transfer from the `.part` file
+  via HTTP Range.
+- **Paper graph**: citation graph (references/citations) for a DOI, arXiv
+  ID, OpenAlex ID/URL, or title text — OpenAlex first, Crossref as the
+  fallback root source, and Semantic Scholar filling any side OpenAlex
+  returned empty.
 - **Cache search**: full-text search (SQLite FTS5) the content of pages already
   fetched and cached, with whitespace-collapsed snippets.
 - **Structured extraction**: JSON-LD, Open Graph, Twitter Card, canonical URL,
@@ -34,7 +60,9 @@ openalex, pubmed, github, semanticscholar, and gdelt.
 - **Compare**: fetch 2–10 URLs and compare their content — size, pairwise
   Jaccard similarity, terms shared by every page and terms unique to each page.
 - **Document reading**: extract text from PDF/DOCX documents (`read_doc`) via
-  URL (SSRF-guarded) or a local file inside the configured sandbox.
+  URL (SSRF-guarded) or a local file inside the configured sandbox. Scanned
+  PDFs without a text layer are OCR'd (first 3 pages) when the external
+  `pdftoppm` and `tesseract` tools are installed.
 - **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
   tool call.
 - **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
@@ -235,6 +263,35 @@ RUSH_SEARCH_LOG_LEVEL = "warn"
 Restart harness ที่ใช้ แล้วตรวจว่ารายการ MCP เห็น `rush-search` ด้วยคำสั่งของ
 harness นั้น (`opencode mcp list` / `claude mcp list` / `codex mcp list`)
 จากนั้นลองเรียก tool `ping` ต้องตอบ `pong` กลับมาจึงถือว่าติดตั้งสำเร็จ
+ก่อนหน้านั้นตรวจสุขภาพแบบโลคัล (ไม่มีการเข้าถึงเครือข่าย) ด้วย
+`rush-search doctor` ได้: ตรวจ config, cache, keystore, engines, browser,
+admin, agent, doc sandbox และ download dir โดย exit code 1 เกิดเฉพาะเมื่อ
+check วิกฤต `config`/`cache` ล้มเหลวเท่านั้น
+
+### วิธีที่ 4: ไฟล์สำเร็จรูปและตัวจัดการแพ็กเกจ (ไม่ต้อง build)
+
+ไม่ต้องมี Rust toolchain ก็เลือกวิธีใดวิธีหนึ่งต่อไปนี้ได้:
+
+- **GitHub Releases** — ดาวน์โหลดไฟล์ prebuilt ให้ตรงแพลตฟอร์มจาก
+  https://github.com/worakorn-prince/rush-search/releases
+  (`rush-search-windows-x64.exe`, `rush-search-linux-x64`,
+  `rush-search-macos-arm64`, `rush-search-macos-x64`; ตรวจแฮชกับ
+  `SHA256SUMS.txt` ในรีลีสเดียวกัน) วางไว้บน `PATH` แล้วลงทะเบียนพาธนั้นกับ
+  harness ของคุณ
+- **npx (npm ไม่ต้องติดตั้งถาวร)** — รันตรง ๆ ด้วย `npx rush-search`
+  (แพ็กเกจ npm ชื่อ `rush-search`, bin `rush-search`; ขั้นตอน postinstall
+  ดาวน์โหลดไฟล์ prebuilt ให้ตรงเครื่องและตรวจ SHA-256 เทียบ
+  `SHA256SUMS.txt` แบบ fail-closed — ข้ามการตรวจเฉพาะโหมด local-copy
+  `RUSH_SEARCH_BINARY` เท่านั้น) สำหรับ MCP client ให้ใช้
+  `{"command": "npx", "args": ["-y", "rush-search"]}` หรือติดตั้งถาวรด้วย
+  `npm install -g rush-search` แล้วเรียกคำสั่ง `rush-search` ตรง ๆ
+- **crates.io (Cargo)** — `cargo install rush-search` (แพ็กเกจ crates.io ชื่อ
+  `rush-search` ต้องมี Rust toolchain; จะติดตั้ง binary `rush-search` ลงใน
+  โฟลเดอร์ bin ของ Cargo ให้)
+
+รายละเอียดครบทุกวิธี การตรวจแฮช และขั้นตอนเผยแพร่ของผู้ดูแล ดู
+[docs/getting-started.md](docs/getting-started.md) (หัวข้อ Prebuilt binaries
+& package managers)
 
 ## ตั้งค่าสำหรับ MCP Client
 
@@ -288,29 +345,33 @@ Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults
 | `server_info` | — | JSON | Returns server identity: `{ "name": "rush-search", "version": "..." }`. |
 | `engines` | — | JSON | Lists registered engines with `name`, `description`, `categories`. |
 | `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. |
-| `fetch` | `url`, `max_chars?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction → cache → truncate. Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
-| `fetch_batch` | `urls` (1–50), `max_chars?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
+| `fetch` | `url`, `max_chars?`, `force_browser?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects, DNS-pinned) → reader-mode extraction → cache → truncate. `force_browser: true` prefers the browser render when the browser backend is enabled (falls back to the HTTP result otherwise). Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
+| `fetch_batch` | `urls` (1–50), `max_chars?`, `force_browser?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. `force_browser` applies per URL. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
-| `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
+| `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5; Thai text is word-segmented at index time and matched as ordered phrases, with a tone-insensitive loose fallback). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
-| `download` | `url`, `filename?`, `max_bytes?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, never overwrites (collisions become `name-1.ext`, `name-2.ext`, …), and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
-| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
-| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work via OpenAlex. Returns `root`, `references`, `citations`, `truncated`. |
-| `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Summarizes the top search results' fetched pages into a concise answer with source citations, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
+| `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Streams to a temporary `.part` file (renamed into place, never overwriting — collisions become `name-1.ext`, `name-2.ext`, …); `resume: true` continues an interrupted transfer from the `.part` file via HTTP Range. Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
+| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Scanned PDFs are OCR'd (first 3 pages) when `pdftoppm` + `tesseract` are installed. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
+| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; Crossref answers as the root source when OpenAlex cannot resolve it (by DOI or title text), and Semantic Scholar fills a references/citations side that comes back empty. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
+| `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Fetches a candidate pool of up to 3× `max_results` pages (at most 10), re-ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
 
 Tool argument notes:
 
 - `max_results` for `search` defaults to `10`.
 - `max_results` for `research` defaults to `5` and must be in `1..=10`.
-- `max_results` for `ask` defaults to `3` and must be in `1..=5`.
+- `max_results` for `ask` defaults to `3` and must be in `1..=5`. `ask`
+  fetches up to 3× that many candidate pages (at most 10), re-ranks them by
+  query relevance, and summarizes only the top `max_results`.
 - `limit` for `cache_search` defaults to `10` and must be in `1..=50`.
 - `urls` for `compare` must contain `2..=10` non-blank URLs; `max_chars` must
   be at least `1` when given.
 - `max_bytes` for `download` must be at least `1` and must not exceed
   `RUSH_SEARCH_MAX_DOWNLOAD_BYTES`; omitted means the configured cap. The
   `filename` argument is sanitized (last path segment, no separators, Unicode
-  alphanumerics plus `.`/`-`/`_`, ≤ 100 chars).
+  alphanumerics plus `.`/`-`/`_`, ≤ 100 chars). `resume: true` continues an
+  interrupted download from the existing `.part` file via HTTP Range
+  (default `false`: always start the `.part` file over).
 - `max_chars` for `read_doc` overrides `RUSH_SEARCH_MAX_CONTENT_CHARS` for that
   call only. Default output format is `markdown` (use `format=json` for JSON).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
@@ -349,17 +410,40 @@ validation — with no external network access:
 ## Fetch pipeline
 
 - **SSRF guard** (`src/url_safety.rs`, enforced again in `src/httpfetch.rs`):
-  allows only `http`/`https`; blocks loopback, private (RFC1918 + ULA),
-  link-local, reserved/multicast/unspecified/broadcast, and cloud metadata
-  endpoints (`169.254.169.254`, metadata domains). IPv4-mapped IPv6
-  (`::ffff:127.0.0.1`) and NAT64 (`64:ff9b::/96`) are normalized before the
-  check. Metadata **IP literals** (`169.254.169.254`, `…250`, `…253`) stay
-  blocked even when private hosts are allowed; metadata **domains**
-  (`metadata.google.internal`, `metadata.azure.com`, …) are blocked only while
-  `allow_private_hosts` is `false`.
+  allows only `http`/`https`; blocks loopback, private (RFC1918 + ULA +
+  CGNAT `100.64.0.0/10` + benchmarking `198.18.0.0/15` + site-local
+  `fec0::/10`), link-local, reserved/multicast/unspecified/broadcast
+  (including discard `100::/64` and Teredo `2001::/32`, plus `192.0.0.0/24`
+  and `192.88.99.0/24`), and cloud metadata endpoints (`169.254.169.254`,
+  `…250`, `…253`, Alibaba `100.100.100.200`, metadata domains).
+  IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`), and 6to4
+  (`2002::/16`) embeddings are normalized to the embedded IPv4 before the
+  check. Metadata **IP literals** stay blocked even when private hosts are
+  allowed; metadata **domains** (`metadata.google.internal`,
+  `metadata.azure.com`, …) are blocked only while `allow_private_hosts` is
+  `false`.
+- **DNS pinning** (`src/httpfetch.rs`, `resolve_client_for`): for domain
+  hosts the resolver runs first, *every* resolved IP must pass the SSRF
+  guard (fail closed — an empty result is an error), and the request is
+  then pinned to the first resolved IP via a reqwest client bound with
+  `.resolve(host, addr)`, cached per host+port+IP for 300 s, so the system
+  resolver is not consulted again for that hop (DNS-rebinding mitigation
+  for HTTP paths; the external-browser path below is exempt).
 - **Redirects**: the HTTP client never auto-follows. Every hop (up to 5) is
   validated by the SSRF guard *before* the request is sent, including
-  `301/302/303/307/308` and relative `Location` values.
+  `301/302/303/307/308` and relative `Location` values; `authorization` and
+  `cookie` headers are dropped when a redirect crosses to another host/port.
+- **Fetch caps**: response bodies are streamed chunk-by-chunk with a byte
+  ceiling (`collect_capped`) instead of being buffered whole — `fetch_text`
+  aborts past `max_content_chars × 4` bytes (minimum 1 MiB), and the raw
+  page fetch behind `fetch`/`fetch_batch` aborts past
+  `max_content_chars × 8` bytes (minimum 64 KiB).
+- **Browser fallback** (`src/browser.rs`, off by default): when enabled and
+  a Chromium-compatible browser is found, JavaScript pages are rendered by
+  launching the external browser — automatically for HTML extracting to
+  under 200 characters, or as the primary result when a call passes
+  `force_browser: true`. The browser follows redirects itself, so the SSRF
+  guard can only inspect the *initial* URL — enable only for trusted sources.
 - **Reader-mode** (`src/reader.rs`): selects the main container
   (`main`, `article`, `[role=main]`, `#content`, `.post-content`, …), removes
   noise subtrees by tag, ARIA `role` and class token (ads, sidebar, widget,
@@ -383,6 +467,11 @@ validation — with no external network access:
 
 - SQLite via bundled `rusqlite`, WAL journal mode, FTS5 index for page content
   kept in sync by triggers.
+- Thai text is indexed word-segmented (`content_seg`/`title_seg`, via the
+  in-module maximal-munch dictionary ported from `thai-fts`) plus a
+  tone-stripped `loose` column; queries segment Thai chunks into ordered
+  FTS5 phrases and fall back to the loose column when a strict search finds
+  nothing (see `src/cache.rs` / `src/cache_search.rs`).
 - Page rows are UPSERTed (stable rowid, no FTS drift); the FTS index is
   rebuilt once at startup to heal older databases.
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
@@ -401,6 +490,7 @@ Current mapping:
 | Key | Environment variable |
 |-----|----------------------|
 | `github_token` | `RUSH_SEARCH_GITHUB_TOKEN` |
+| `agent_api_key` | `RUSH_SEARCH_AGENT_API_KEY` |
 
 Resolution order: the environment variable wins if set and non-empty; otherwise
 the value from the keystore file is used. Secret values are never logged.
@@ -447,26 +537,33 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
 | `RUSH_SEARCH_GITHUB_TOKEN` | *(unset)* | GitHub personal access token. When set, the `github` engine sends `Authorization: Bearer` and gets a higher rate limit. Takes precedence over the keystore `github_token` entry. |
 | `RUSH_SEARCH_PREWARM` | `true` | When `true`, the server cleans expired cache entries and enforces the size limit on startup. Never fails server start. |
-| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. |
-| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. |
-| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Reserved for the phase-2 browser backend. |
+| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Accepted in config; browser renders always pass `--headless=new` to the external browser regardless of this value (`src/browser.rs`). |
+| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Maximum concurrent browser renders, clamped to `1..=8` (`src/browser.rs`). |
+| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Overall browser render timeout in seconds; half of it is also passed as the browser `--virtual-time-budget`. |
 | `RUSH_SEARCH_BROWSER_ENABLED` | `false` | When `true`, enables the browser fallback renderer for pages needing JavaScript. Requires Chromium/Chrome/Edge on the host. |
 | `RUSH_SEARCH_CHROMIUM_PATH` | *(unset)* | Path to the Chromium/Chrome/Edge executable. When unset, the server searches `PATH` and standard install locations. |
 | `RUSH_SEARCH_AGENT_BACKEND` | `off` | Summarization backend: `off`, `api`, `claude-code`, or `codex`. |
 | `RUSH_SEARCH_AGENT_API_URL` | `https://api.openai.com/v1/chat/completions` | LLM API endpoint used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
-| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | LLM request timeout in seconds when `agent_backend=api`. |
-| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for the `paper_graph` tool's citation lookups. |
-| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication; accepts loopback addresses only. |
+| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | Agent request timeout in seconds: LLM calls (`api`) and CLI backends (`claude-code`/`codex`, killed on timeout). |
+| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for the `paper_graph` tool's citation lookups (primary source). |
+| `RUSH_SEARCH_CROSSREF_BASE_URL` | `https://api.crossref.org` | Base URL for Crossref REST API requests used by `paper_graph` when OpenAlex cannot resolve the root work (DOI lookup or title search). |
+| `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL` | `https://api.semanticscholar.org/graph/v1` | Base URL for Semantic Scholar Graph API requests used by `paper_graph` to fill references/citations that OpenAlex returned empty. |
+| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set; accepts loopback addresses only. |
 | `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
+| `RUSH_SEARCH_ADMIN_TOKEN` | *(unset)* | Optional admin token. Empty/whitespace means unset (loopback-only, no authentication — the default). When set, every admin route except `GET /healthz` requires a matching `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header and otherwise returns `401 {"error":"unauthorized"}`. Never logged or shown in `/api/config`. |
 
 ## Admin page
 
 The admin page is a small, loopback-only HTTP interface for checking server
 status and viewing (redacted) configuration. It is **disabled by default** and
-has **no authentication** — it only accepts loopback addresses so it cannot be
-reached from the network without a proxy in front of it.
+has **no authentication by default** — it only accepts loopback addresses so it
+cannot be reached from the network without a proxy in front of it. Optionally,
+setting `RUSH_SEARCH_ADMIN_TOKEN` requires a matching `Authorization: Bearer`
+or `X-Admin-Token` header on every route except `GET /healthz` (including the
+dashboard); requests without a valid token get `401`. `/api/status` also
+reports live per-engine metrics (`successes`/`failures`/`last_error`).
 
 ### Enable
 
@@ -481,10 +578,10 @@ Then open `http://127.0.0.1:7878` in a browser.
 
 | Path | Method | Description |
 |------|--------|-------------|
-| `/` | GET | HTML dashboard with version, uptime, cache stats, and engine list. |
-| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, engine names. |
+| `/` | GET | HTML dashboard with version, uptime, cache stats, and per-engine success/failure counters. |
+| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error}`. |
 | `/api/config` | GET | JSON: redacted configuration (no secrets/tokens/keys). |
-| `/healthz` | GET | Plain text `ok` with HTTP 200. |
+| `/healthz` | GET | Plain text `ok` with HTTP 200. Always open, even when a token is set. |
 
 All responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. No CORS headers are set.
 
@@ -503,22 +600,47 @@ MCP Client → MCP Server (stdio) → Tool Layer
 
 See the Architecture overview above for the full design.
 
-## Known limitations (MVP)
+## Known limitations
 
-- **S7 — synchronous cache in async paths**: `rusqlite` is synchronous and
-  shared behind a `Mutex`; cache access can serialize under heavy concurrent
-  load. Planned: `spawn_blocking` or a dedicated connection pool in a later
-  phase.
-- **N2 — DNS rebinding**: the SSRF guard validates URLs (and literal IPs), but
-  hostnames are not re-resolved and pinned between the check and the request,
-  so a DNS-rebinding attacker with a cooperating resolver could still reach an
-  internal address. Mitigation is planned for a later phase.
+- **S7 — synchronous cache behind a shared connection**: `rusqlite` is
+  synchronous with a single connection shared behind a `Mutex`. The async
+  cache wrappers run the blocking calls via `spawn_blocking`, but SQLite
+  access itself can still serialize under heavy concurrent load; a
+  dedicated connection pool is planned for a later phase.
+- **DNS rebinding — pinned on HTTP paths, exempt in the browser path**:
+  HTTP fetches resolve each hostname, validate *every* resolved IP
+  fail-closed, and pin the request to a resolved IP per hop (300 s cache),
+  so the check and the connection use the same address. The external
+  browser fallback/forced rendering is the exception: the browser resolves
+  and follows redirects itself, so only the initial URL is SSRF-checked.
+- **Browser fallback is off by default**: JavaScript rendering requires
+  `RUSH_SEARCH_BROWSER_ENABLED=true` plus a Chromium/Chrome/Edge binary on
+  the host; `force_browser: true` forces the render per fetch call but
+  falls back to the HTTP result when the browser is unavailable or fails.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
-  from PDF/DOCX files; scanned PDFs without a text layer (no OCR) are not
-  supported. Browser rendering is phase-2 scope.
-- **Downloads are single-shot**: `download` only fetches files that pass the
-  SSRF guard, writes them into the configured download directory and never
-  resumes or retries partial transfers (no HTTP range/resume support yet).
+  from PDF/DOCX files; scanned PDFs without a text layer are OCR'd
+  (first 3 pages) only when the external `pdftoppm` and `tesseract` tools
+  are installed, and otherwise return the usual "no extractable text" error.
+- **Thai cache search is word-segmented**: contiguous Thai text is
+  segmented into words at index time and queries are matched as ordered
+  phrases, with a tone-insensitive loose fallback when a strict search
+  finds nothing.
+- **Downloads resume via `.part`**: `download` streams files that pass the
+  SSRF guard to a temporary `.part` file (aborting past the size cap), then
+  renames it into place. With `resume: true`, an interrupted transfer is
+  continued from the existing `.part` file via HTTP Range; the default
+  (`resume: false`) always restarts, and a failed non-resume transfer
+  deletes its `.part` file.
+- **Admin page has no authentication by default**: it is loopback-only and
+  disabled by default; setting `RUSH_SEARCH_ADMIN_TOKEN` optionally
+  requires a token header on every route except `GET /healthz`. Do not
+  expose it beyond loopback either way.
+- **The `ask` agent backend needs its own credentials**: the `api` backend
+  requires an API key, and the `claude-code`/`codex` backends require that
+  CLI installed and signed in. The CLI backends run tool-less
+  (`claude --tools "" --disallowedTools mcp__*`; `codex exec --sandbox
+  read-only --ephemeral`), the prompt treats web content as untrusted
+  evidence, and a timed-out CLI process is killed.
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex

@@ -206,6 +206,14 @@ Restart the harness you use and check that its MCP list shows `rush-search`
 `ping` tool; it must return `pong` for the installation to be considered
 successful.
 
+Before that, an offline local health check is available: run the binary
+with the `doctor` subcommand (`rush-search doctor`). It loads the
+configuration and reports PASS/WARN/FAIL lines for config, cache, keystore,
+engines, browser, admin, agent, doc sandbox, and download dir — no network
+access, and no secret values are printed. The exit code is 1 only when a
+critical check (`config` or `cache`) fails; warnings and non-critical
+failures still exit 0.
+
 ## Prebuilt binaries & package managers
 
 No Rust toolchain needed — pick any of these:
@@ -240,7 +248,15 @@ npm install -g rush-search    # optional global install
 The package's postinstall step downloads the matching prebuilt binary from
 GitHub Releases into the package's `vendor/` folder; the `rush-search`
 command is a thin shim that forwards stdin/stdout/stderr (MCP stdio) and the
-exit code. For MCP clients:
+exit code. The downloaded binary's SHA-256 is verified against
+`SHA256SUMS.txt` from the same release before it is used: a mismatch, a
+missing sums file, or a missing entry for the asset is **fail-closed** —
+the downloaded file is deleted and the install exits with code 1. The only
+exception is local-copy mode: when `RUSH_SEARCH_BINARY` points at an
+existing local binary, the installer copies that file instead of
+downloading and skips checksum verification (it is your own file). A plain
+download failure (network/HTTP error) is different: it only prints install
+alternatives and lets the npm install itself succeed. For MCP clients:
 
 ```json
 {
@@ -250,7 +266,9 @@ exit code. For MCP clients:
 }
 ```
 
-Set `RUSH_SEARCH_BINARY` to a force a specific binary path.
+Set `RUSH_SEARCH_BINARY` to force a specific binary path (copied locally at
+install time, preferred by the shim at runtime; checksum verification is
+skipped in this local mode).
 
 ### crates.io (`cargo install`)
 
@@ -340,10 +358,10 @@ that token in an `Authorization: Bearer <token>` or
 | `fetch` | `url`, `max_chars?`, `force_browser?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction → cache → truncate. Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
 | `fetch_batch` | `urls` (1–50), `max_chars?`, `force_browser?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
-| `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
+| `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5; Thai text is word-segmented at index time and matched as ordered phrases, with a tone-insensitive loose fallback). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
-| `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, never overwrites (collisions become `name-1.ext`, `name-2.ext`, …), and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
+| `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Streams to a temporary `.part` file, renamed into place on success (never overwrites — collisions become `name-1.ext`, `name-2.ext`, …); `resume: true` continues an interrupted transfer from the `.part` file via HTTP Range, and a failed transfer keeps the `.part` file only in that case. Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
 | `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). Scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
 | `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; when it cannot resolve the root, Crossref answers instead (by DOI, or by title text), and when a references/citations side comes back empty, Semantic Scholar fills it. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
 | `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Searches and fetches a candidate pool of up to 3× `max_results` pages (bounded by the search ceiling of 10), ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |

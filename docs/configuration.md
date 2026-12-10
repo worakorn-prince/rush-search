@@ -6,7 +6,10 @@
 [Design & limitations](design-and-limitations.md)
 
 Configuration precedence: `RUSH_SEARCH_*` environment variables > `.env`
-file > built-in defaults. Copy the [`.env.example`](../.env.example)
+file > built-in defaults. (Install channels — prebuilt binaries,
+`npx rush-search`, and `cargo install rush-search` — are covered in
+[Getting started](getting-started.md#prebuilt-binaries--package-managers).)
+Copy the [`.env.example`](../.env.example)
 template to `.env` and adjust the values you need:
 
 ```powershell
@@ -29,7 +32,9 @@ The table below covers every variable in the current `.env.example`
 template, plus the supported variables that have built-in defaults but are
 not currently present in the template (`RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`,
 `RUSH_SEARCH_GITHUB_TOKEN`, `RUSH_SEARCH_BROWSER_HEADLESS`,
-`RUSH_SEARCH_BROWSER_POOL_SIZE`, `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS`).
+`RUSH_SEARCH_BROWSER_POOL_SIZE`, `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS`,
+`RUSH_SEARCH_CROSSREF_BASE_URL`, `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL`,
+`RUSH_SEARCH_ADMIN_TOKEN`).
 Defaults shown are the built-in defaults, not the template values where the
 two differ.
 
@@ -58,22 +63,27 @@ two differ.
 | `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
 | `RUSH_SEARCH_GITHUB_TOKEN` | *(unset)* | GitHub personal access token. When set, the `github` engine sends `Authorization: Bearer` and gets a higher rate limit. Takes precedence over the keystore `github_token` entry. Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_PREWARM` | `true` | When `true`, the server cleans expired cache entries and enforces the size limit on startup. Never fails server start. |
-| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
-| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
-| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Reserved for the phase-2 browser backend. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Accepted in config; browser renders always pass `--headless=new` to the external browser regardless of this value (`src/browser.rs`). Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Maximum concurrent browser renders, clamped to `1..=8` (`src/browser.rs`). Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS` | `60` | Overall browser render timeout in seconds; half of it is also passed as the browser `--virtual-time-budget`. Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_BROWSER_ENABLED` | `false` | When `true`, enables the browser fallback renderer for pages needing JavaScript. Requires Chromium/Chrome/Edge on the host. |
 | `RUSH_SEARCH_CHROMIUM_PATH` | *(unset)* | Path to the Chromium/Chrome/Edge executable. When unset, the server searches `PATH` and standard install locations. |
 | `RUSH_SEARCH_AGENT_BACKEND` | `off` | Summarization backend: `off`, `api`, `claude-code`, or `codex`. |
 | `RUSH_SEARCH_AGENT_API_URL` | `https://api.openai.com/v1/chat/completions` | LLM API endpoint used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
-| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | LLM request timeout in seconds when `agent_backend=api`. |
+| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | Agent request timeout in seconds: LLM calls (`api`) and CLI backends (`claude-code`/`codex`, killed on timeout). |
 | `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. Accepts loopback addresses only; no authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set. |
 | `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
 | `RUSH_SEARCH_ADMIN_TOKEN` | *(unset)* | Optional admin token. Empty/whitespace means unset (loopback-only, no authentication — the default). When set, every admin route except `GET /healthz` requires a matching `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header and otherwise returns `401 {"error":"unauthorized"}`. The value is never logged or shown in `/api/config` or the dashboard. Not currently in the `.env.example` template. |
 
 ## Configuration notes
 
+- **Validate locally with `doctor`**: run `rush-search doctor` to check the
+  loaded configuration without any network access — it reports config,
+  cache, keystore, engines, browser, admin, agent, doc sandbox, and
+  download dir status (never printing secret values), and exits 1 only
+  when a critical `config`/`cache` check fails.
 - **Keystore**: credentials live in the JSON keystore file (see
   [Keystore](#keystore-credentials)); environment variables take precedence
   over keystore entries, and the file is hot-reloaded when it changes.
