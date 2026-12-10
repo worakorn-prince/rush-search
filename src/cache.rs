@@ -11,8 +11,9 @@ use crate::fetcher::FetchedPage;
 use crate::thai::{has_thai, loose_form, segment_for_index, word_tokens};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Cached page entry.
 #[derive(Debug, Clone)]
@@ -39,6 +40,8 @@ pub struct CachedSearch {
 #[derive(Debug)]
 pub struct Cache {
     conn: Arc<Mutex<Connection>>,
+    readers: Vec<Arc<Mutex<Connection>>>,
+    reader_cursor: AtomicUsize,
     config: AppConfig,
 }
 
@@ -64,11 +67,25 @@ impl Cache {
             )));
         }
 
+        Self::configure_connection(&conn)?;
+
         // Create tables
         Self::init_schema(&conn)?;
 
+        let reader_count = config.cache.read_connections.clamp(1, 16);
+        let mut readers = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let reader = Connection::open(&db_path).map_err(|e| {
+                AppError::ConfigError(format!("failed to open cache reader connection: {e}"))
+            })?;
+            Self::configure_connection(&reader)?;
+            readers.push(Arc::new(Mutex::new(reader)));
+        }
+
         let cache = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
+            reader_cursor: AtomicUsize::new(0),
             config: config.clone(),
         };
 
@@ -79,10 +96,34 @@ impl Cache {
         Ok(cache)
     }
 
+    fn configure_connection(conn: &Connection) -> Result<(), AppError> {
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| AppError::ConfigError(format!("failed to set busy_timeout: {e}")))?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(|e| AppError::ConfigError(format!("failed to enable WAL mode: {e}")))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(AppError::ConfigError(format!(
+                "expected journal_mode 'wal', got '{journal_mode}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Acquire the connection lock, recovering from a poisoned mutex instead of
     /// panicking (a panic elsewhere must not make the cache unusable).
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.lock_conn();
+        }
+        let index = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[index]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Indexed forms of a page's text: the Thai-segmented content and title
@@ -350,7 +391,7 @@ impl Cache {
 
     /// Get a page from cache if it exists and hasn't expired.
     pub fn get_page(&self, url: &str) -> Result<Option<CachedPage>, AppError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_reader();
         let now = Self::now();
 
         let mut stmt = conn
@@ -432,7 +473,7 @@ impl Cache {
         query: &str,
         filters_hash: &str,
     ) -> Result<Option<Vec<SearchResult>>, AppError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_reader();
         let now = Self::now();
         let query_hash = Self::hash_query(query, filters_hash);
 
@@ -605,7 +646,7 @@ impl Cache {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn();
+        let conn = self.lock_reader();
         let now = Self::now();
 
         let results = Self::run_fts_query(&conn, "content_seg", &match_expr, now, limit)?;
@@ -696,7 +737,7 @@ impl Cache {
 
     /// Get cache statistics.
     pub fn stats(&self) -> Result<CacheStats, AppError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_reader();
 
         let page_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM pages", [], |row| row.get(0))
@@ -856,6 +897,124 @@ mod tests {
         assert_eq!(cached.url, "https://example.com/page1");
         assert_eq!(cached.content, "Page content here");
         assert_eq!(cached.title, Some("Test Page".to_string()));
+    }
+
+    #[test]
+    fn test_cache_readers_parallel_reads_wal_and_reopen() {
+        let (mut config, _temp) = test_config();
+        config.cache.read_connections = 4;
+        let cache = Arc::new(Cache::new(&config).unwrap());
+        assert_eq!(
+            cache.readers.len(),
+            4,
+            "four reader connections should be opened"
+        );
+
+        for reader in &cache.readers {
+            let conn = reader.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal", "reader must be in WAL mode");
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(busy_timeout, 5000, "reader busy_timeout");
+        }
+
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/parallel",
+                "parallel reader content zebra",
+            ))
+            .unwrap();
+        let stored_search = vec![make_search_result(
+            "Parallel",
+            "https://example.com/parallel",
+        )];
+        cache
+            .put_search("parallel query", "fh", &stored_search)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                let page = cache
+                    .get_page("https://example.com/parallel")
+                    .unwrap()
+                    .expect("page must be visible to every reader");
+                assert_eq!(page.content, "parallel reader content zebra");
+
+                let found = cache
+                    .get_search("parallel query", "fh")
+                    .unwrap()
+                    .expect("search cache must be visible to every reader");
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].url, "https://example.com/parallel");
+
+                let hits = cache.search_pages_fts("zebra", 10).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].url, "https://example.com/parallel");
+
+                let stats = cache.stats().unwrap();
+                assert_eq!(stats.page_count, 1);
+                assert_eq!(stats.search_count, 1);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(
+            cache
+                .reader_cursor
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "readers should be selected round-robin"
+        );
+
+        // Writer path still works after readers exist: new writes are
+        // visible to readers, and cleanup (a delete) still removes rows.
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/parallel-2",
+                "second parallel page",
+            ))
+            .unwrap();
+        assert!(
+            cache
+                .get_page("https://example.com/parallel-2")
+                .unwrap()
+                .is_some()
+        );
+        {
+            let conn = cache.lock_conn();
+            conn.execute(
+                "UPDATE pages SET expires_at = 0 WHERE url = ?1",
+                rusqlite::params!["https://example.com/parallel-2"],
+            )
+            .unwrap();
+        }
+        let deleted = cache.cleanup_expired().unwrap();
+        assert!(deleted >= 1, "cleanup should delete the expired page");
+        assert!(
+            cache
+                .get_page("https://example.com/parallel-2")
+                .unwrap()
+                .is_none()
+        );
+
+        // Reopening the same database (existing schema) preserves data.
+        drop(cache);
+        let reopened = Cache::new(&config).unwrap();
+        let page = reopened
+            .get_page("https://example.com/parallel")
+            .unwrap()
+            .expect("data must survive reopening the same DB");
+        assert_eq!(page.content, "parallel reader content zebra");
+        let stats = reopened.stats().unwrap();
+        assert_eq!(stats.page_count, 1);
+        assert_eq!(stats.search_count, 1);
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub struct BrowserConfig {
     pub timeout_seconds: u64,
 }
 
+fn default_cache_read_connections() -> usize {
+    4
+}
+
 /// Cache settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
@@ -30,6 +34,8 @@ pub struct CacheConfig {
     pub cache_ttl_seconds: u64,
     pub cache_max_size_mb: u64,
     pub prewarm_enabled: bool,
+    #[serde(default = "default_cache_read_connections")]
+    pub read_connections: usize,
 }
 
 /// Keystore settings: path to the JSON keystore file.
@@ -157,6 +163,7 @@ impl Default for AppConfig {
                 cache_ttl_seconds: 86400,
                 cache_max_size_mb: 500,
                 prewarm_enabled: true,
+                read_connections: 4,
             },
             engines: EnginesConfig {
                 default_engines: vec![
@@ -253,6 +260,12 @@ impl AppConfig {
             config.cache.cache_max_size_mb = v.parse().map_err(|e| {
                 AppError::ConfigError(format!("invalid RUSH_SEARCH_CACHE_MAX_SIZE_MB: {e}"))
             })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_CACHE_READ_CONNECTIONS") {
+            let parsed: usize = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_CACHE_READ_CONNECTIONS: {e}"))
+            })?;
+            config.cache.read_connections = parsed.clamp(1, 16);
         }
 
         // --- Engines ---
@@ -494,6 +507,7 @@ mod tests {
         assert_eq!(config.log_level, "info");
         assert_eq!(config.cache.cache_ttl_seconds, 86400);
         assert_eq!(config.cache.cache_max_size_mb, 500);
+        assert_eq!(config.cache.read_connections, 4);
         assert_eq!(
             config.engines.default_engines,
             vec!["duckduckgo", "bing", "mojeek"]
@@ -541,6 +555,17 @@ mod tests {
         assert_eq!(config.agent.agent_backend, "api");
         // untouched defaults remain
         assert_eq!(config.network.request_timeout_seconds, 30);
+    }
+
+    #[test]
+    fn cache_read_connections_env_clamped() {
+        for (raw, expected) in [("0", 1usize), ("3", 3), ("99", 16)] {
+            let config = AppConfig::from_env_vars(
+                env_map(&[("RUSH_SEARCH_CACHE_READ_CONNECTIONS", raw)]).into_iter(),
+            )
+            .expect("read connections should load");
+            assert_eq!(config.cache.read_connections, expected, "raw={raw}");
+        }
     }
 
     #[test]

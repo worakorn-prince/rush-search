@@ -38,8 +38,16 @@ In pipeline terms:
 
 ## Search pipeline
 
-- Fan-out to the configured engines with bounded concurrency and a token-bucket
-  rate limiter (global + per-engine).
+- Fan-out to the configured engines with bounded concurrency: a
+  `Semaphore` sized by `AggregatorOptions.concurrency_limit` (clamped to at
+  least 1; the server seeds it from `network.max_concurrent_fetch`,
+  `RUSH_SEARCH_MAX_CONCURRENT_FETCH`, default 8) admits only that many
+  engine searches at once. Each engine task acquires its token-bucket rate
+  limit (global + per-engine) inside its own task, in parallel, instead of
+  waiting in sequence before fan-out. Results are collected with
+  `FuturesUnordered`, so per-engine stats and circuit-breaker outcomes are
+  recorded as soon as each engine finishes rather than in spawn order; the
+  rescue path uses the same bounded fan-out.
 - RRF fusion, near-duplicate removal, and category/domain/text/freshness
   filtering.
 - Circuit breaker per engine, held by the server's single long-lived
@@ -111,8 +119,14 @@ In pipeline terms:
 
 - SQLite via bundled `rusqlite`, WAL journal mode, FTS5 index for page content
   kept in sync by triggers. The async cache wrappers run the blocking calls
-  via `spawn_blocking`, but the single shared connection behind a `Mutex`
-  can still serialize SQLite access (see Known limitations).
+  via `spawn_blocking`. Access is split by direction: a single writer
+  connection behind a `Mutex` handles schema init, writes, deletes, and
+  cleanup, while a pool of read-only connections (`cache.read_connections`,
+  default 4, `RUSH_SEARCH_CACHE_READ_CONNECTIONS`, clamped to `1..=16`) on
+  the same WAL database serves the read-only paths (`get_page`,
+  `get_search`, `search_pages_fts`, `stats`), chosen round-robin. Every
+  reader sets `PRAGMA busy_timeout` to 5000 ms and runs in WAL mode, so
+  reads can proceed in parallel instead of queueing behind the writer.
 - Thai text is indexed word-segmented: `content_seg`/`title_seg` columns
   hold the output of the in-module maximal-munch segmenter (dictionary
   ported from `thai-fts`, `src/thai.rs`), and a `loose` column holds the
@@ -187,12 +201,14 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   guard inspects only the initial URL before launch — enable this backend
   only for trusted URL sources. This applies to the automatic fallback and
   to forced renders (`force_browser: true`) alike.
-- **S7 — synchronous cache behind a shared connection**: `rusqlite` is
-  synchronous with a single connection shared behind a `Mutex`. The async
-  wrappers now run the blocking calls via `spawn_blocking`
-  (`src/cache.rs`), so the async runtime is no longer blocked, but SQLite
-  access itself can still serialize under heavy concurrent load. Planned:
-  a dedicated connection pool in a later phase.
+- **S7 — synchronous cache, split read/write connections**: `rusqlite` is
+  synchronous, so the async wrappers run the blocking calls via
+  `spawn_blocking` (`src/cache.rs`) and the async runtime is never blocked.
+  Writes still serialize on the single writer connection behind a `Mutex`,
+  but read-only paths now run in parallel against the round-robin reader
+  pool on the same WAL database (see [Cache](#cache)), so reads no longer
+  queue behind writes. The remaining serialization point is concurrent
+  writers, which are intentionally kept on the one writer connection.
 - **DNS rebinding — mitigated on HTTP paths, exempt in the browser path**:
   HTTP fetches resolve each hostname, validate *every* resolved IP
   fail-closed, and pin the request to a resolved IP for that hop (pinned

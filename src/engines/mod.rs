@@ -35,7 +35,7 @@ use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use crate::keystore::Keystore;
-use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -137,10 +137,11 @@ impl EngineRegistry {
         let limit = concurrency_limit.max(1);
         let semaphore = Arc::new(Semaphore::new(limit));
 
-        let futures = self.engines.iter().map(|engine| {
+        let mut futures: FuturesUnordered<_> = FuturesUnordered::new();
+        for engine in &self.engines {
             let engine = Arc::clone(engine);
             let semaphore = Arc::clone(&semaphore);
-            async move {
+            futures.push(async move {
                 let permit = match semaphore.acquire_owned().await {
                     Ok(p) => p,
                     Err(e) => {
@@ -157,10 +158,14 @@ impl EngineRegistry {
                 let result = engine.search(query, max_results, filters).await;
                 drop(permit);
                 (engine.name().to_string(), result)
-            }
-        });
+            });
+        }
 
-        join_all(futures).await
+        let mut outcomes = Vec::with_capacity(self.engines.len());
+        while let Some(outcome) = futures.next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
     }
 }
 

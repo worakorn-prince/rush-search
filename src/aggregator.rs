@@ -10,8 +10,10 @@ use crate::engines::{Engine, EngineRegistry, SearchResult};
 use crate::error::AppError;
 use crate::health::{CircuitBreaker, CircuitState};
 use crate::ratelimit::TokenBucket;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 
 /// Freshness hint for search results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -276,11 +278,6 @@ impl Aggregator {
             }
         }
 
-        // Rate limit acquire for each engine
-        for engine in &engines_to_query {
-            self.rate_limiter.acquire(engine.name()).await;
-        }
-
         let primary_results = self
             .fan_out_and_collect(query, &engines_to_query, options)
             .await?;
@@ -340,43 +337,59 @@ impl Aggregator {
     ) -> Result<Vec<(String, Vec<SearchResult>)>, AppError> {
         let filters = options.filters.as_ref();
         let max_results = options.max_results;
+        let concurrency_limit = options.concurrency_limit.max(1);
+        let semaphore = Arc::new(Semaphore::new(concurrency_limit));
 
-        let mut futures = Vec::new();
-        for engine in engines {
+        let mut futures: FuturesUnordered<_> = FuturesUnordered::new();
+        for (index, engine) in engines.iter().enumerate() {
             let engine = Arc::clone(engine);
             let query = query.to_string();
             let filters = filters.cloned();
             let cb = self.circuit_breakers.get(engine.name()).cloned();
             let fallback_cb = cb.clone();
             let fallback_name = engine.name().to_string();
+            let semaphore = Arc::clone(&semaphore);
+            let rate_limiter = Arc::clone(&self.rate_limiter);
 
-            futures.push((
-                fallback_name,
-                fallback_cb,
-                tokio::spawn(async move {
-                    let result = engine.search(&query, max_results, filters.as_ref()).await;
-                    (engine.name().to_string(), result, cb)
-                }),
-            ));
+            let handle = tokio::spawn(async move {
+                let name = engine.name().to_string();
+                rate_limiter.acquire(&name).await;
+                let _permit = match semaphore.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(e) => {
+                        return (
+                            index,
+                            name.clone(),
+                            Err(AppError::EngineError {
+                                engine: name,
+                                message: format!("concurrency semaphore closed: {e}"),
+                            }),
+                            cb,
+                        );
+                    }
+                };
+                let result = engine.search(&query, max_results, filters.as_ref()).await;
+                (index, name, result, cb)
+            });
+
+            futures.push(async move {
+                match handle.await {
+                    Ok(v) => v,
+                    Err(_) => (
+                        index,
+                        fallback_name.clone(),
+                        Err(AppError::EngineError {
+                            engine: fallback_name,
+                            message: "engine task failed".to_string(),
+                        }),
+                        fallback_cb,
+                    ),
+                }
+            });
         }
 
-        let mut ok_results = Vec::new();
-        for (fallback_name, fallback_cb, fut) in futures {
-            let (name, result, cb) = match fut.await {
-                Ok(v) => v,
-                Err(_) => {
-                    // Task join error (engine panicked/was cancelled):
-                    // record a failure so a claimed half-open probe slot is
-                    // always released instead of sticking forever.
-                    self.engine_stats
-                        .record_failure(&fallback_name, "engine task failed");
-                    if let Some(breaker) = fallback_cb {
-                        breaker.record_failure().await;
-                    }
-                    continue;
-                }
-            };
-
+        let mut ok_results: Vec<(usize, String, Vec<SearchResult>)> = Vec::new();
+        while let Some((index, name, result, cb)) = futures.next().await {
             match result {
                 Ok(results) => {
                     self.engine_stats.record_success(&name);
@@ -384,7 +397,7 @@ impl Aggregator {
                         cb.record_success().await;
                     }
                     if !results.is_empty() {
-                        ok_results.push((name, results));
+                        ok_results.push((index, name, results));
                     }
                 }
                 Err(error) => {
@@ -392,12 +405,15 @@ impl Aggregator {
                     if let Some(cb) = cb {
                         cb.record_failure().await;
                     }
-                    // Engine error is logged via circuit breaker, skip
                 }
             }
         }
 
-        Ok(ok_results)
+        ok_results.sort_by_key(|(index, _, _)| *index);
+        Ok(ok_results
+            .into_iter()
+            .map(|(_, name, results)| (name, results))
+            .collect())
     }
 
     /// Reciprocal Rank Fusion (RRF) to merge results from multiple engines.
@@ -577,11 +593,6 @@ impl Aggregator {
             return Ok(Vec::new());
         }
 
-        // Acquire rate limit for fallback engines
-        for engine in &fallback_engines {
-            self.rate_limiter.acquire(engine.name()).await;
-        }
-
         let rescue_results = self
             .fan_out_and_collect(query, &fallback_engines, options)
             .await?;
@@ -602,13 +613,17 @@ mod tests {
     use crate::health::CircuitBreaker;
     use crate::ratelimit::TokenBucket;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    // Re-use FakeEngine from engines::mod.rs tests
     struct FakeEngine {
         name: String,
         result_count: usize,
         fail: bool,
         results: Vec<SearchResult>,
+        delay: Duration,
+        active: Option<Arc<AtomicUsize>>,
+        max_active: Option<Arc<AtomicUsize>>,
     }
 
     impl FakeEngine {
@@ -618,7 +633,25 @@ mod tests {
                 result_count,
                 fail: false,
                 results: Vec::new(),
+                delay: Duration::ZERO,
+                active: None,
+                max_active: None,
             }
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
+        fn with_shared_counters(
+            mut self,
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+        ) -> Self {
+            self.active = Some(active);
+            self.max_active = Some(max_active);
+            self
         }
 
         #[allow(dead_code)]
@@ -633,6 +666,9 @@ mod tests {
                 result_count: 0,
                 fail: true,
                 results: Vec::new(),
+                delay: Duration::ZERO,
+                active: None,
+                max_active: None,
             }
         }
     }
@@ -670,7 +706,16 @@ mod tests {
             _filters: Option<&'a SearchFilters>,
         ) -> futures::future::BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
             Box::pin(async move {
-                if self.fail {
+                if let Some(active) = &self.active {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(max_active) = &self.max_active {
+                        max_active.fetch_max(current, Ordering::SeqCst);
+                    }
+                }
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                let result = if self.fail {
                     Err(AppError::EngineError {
                         engine: self.name.clone(),
                         message: "fake failure".to_string(),
@@ -692,7 +737,11 @@ mod tests {
                             published: None,
                         })
                         .collect())
+                };
+                if let Some(active) = &self.active {
+                    active.fetch_sub(1, Ordering::SeqCst);
                 }
+                result
             })
         }
     }
@@ -741,6 +790,123 @@ mod tests {
             &test_health(),
             options.unwrap_or_default(),
         )
+    }
+
+    #[tokio::test]
+    async fn fan_out_respects_concurrency_limit_and_records_all_engines() {
+        let delay = Duration::from_millis(60);
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let topics = [
+            "Alpha gardening guide for beginners",
+            "Beta quantum physics lecture notes",
+            "Gamma traditional cooking recipes",
+            "Delta mountain travel itinerary",
+        ];
+        let mut engines: Vec<Arc<dyn Engine>> = Vec::new();
+        for (i, topic) in topics.iter().enumerate() {
+            let engine_name = format!("e{i}");
+            engines.push(Arc::new(
+                FakeEngine::new(&engine_name, 1)
+                    .with_results(vec![make_result(
+                        &engine_name,
+                        0,
+                        topic,
+                        &format!("https://fake.test/{engine_name}/0"),
+                        "A sufficiently long and distinctive snippet for this fake result",
+                    )])
+                    .with_delay(delay)
+                    .with_shared_counters(Arc::clone(&active), Arc::clone(&max_active)),
+            ));
+        }
+        engines.push(Arc::new(
+            FakeEngine::failing("bad")
+                .with_delay(delay)
+                .with_shared_counters(Arc::clone(&active), Arc::clone(&max_active)),
+        ));
+        let registry = make_registry_with_engines(engines);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+        let options = AggregatorOptions {
+            concurrency_limit: 2,
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let results = agg
+            .search_with_options("rust concurrency", &options)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        let observed_max = max_active.load(Ordering::SeqCst);
+        assert!(
+            observed_max <= 2,
+            "at most 2 engines may run at once, observed {observed_max}"
+        );
+        assert_eq!(observed_max, 2, "the limit should actually be reached");
+        // Five engines at 60ms would take 300ms sequentially; with a limit
+        // of 2 the ideal is three 60ms batches (~180ms). Keep the bound
+        // loose so a slow CI runner does not flake.
+        assert!(
+            elapsed < Duration::from_millis(270),
+            "fan-out should beat sequential time, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "engines should actually delay, elapsed {elapsed:?}"
+        );
+
+        assert_eq!(results.len(), 4, "one fused result per successful engine");
+        let mut result_engines: Vec<String> = results.iter().map(|r| r.engine.clone()).collect();
+        result_engines.sort();
+        assert_eq!(result_engines, vec!["e0", "e1", "e2", "e3"]);
+        let mut urls: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
+        urls.sort();
+        urls.dedup();
+        assert_eq!(urls.len(), 4, "RRF must keep every engine result");
+
+        for i in 0..4 {
+            let stat = stats
+                .get(&format!("e{i}"))
+                .unwrap_or_else(|| panic!("stats missing for e{i}"));
+            assert_eq!(stat.successes, 1, "e{i} successes");
+            assert_eq!(stat.failures, 0, "e{i} failures");
+        }
+        let bad_stat = stats.get("bad").expect("stats missing for bad");
+        assert_eq!(bad_stat.successes, 0);
+        assert_eq!(bad_stat.failures, 1);
+        assert!(
+            bad_stat
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("fake failure")),
+            "bad engine last_error: {:?}",
+            bad_stat.last_error
+        );
+
+        let snapshots = agg.circuit_snapshots();
+        assert_eq!(snapshots.len(), 5);
+        for name in ["e0", "e1", "e2", "e3"] {
+            let snap = snapshots
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .unwrap_or_else(|| panic!("circuit snapshot missing for {name}"));
+            assert_eq!(snap.1, CircuitState::Closed, "{name} circuit state");
+            assert_eq!(snap.2, 0, "{name} consecutive failures");
+        }
+        let bad_snap = snapshots
+            .iter()
+            .find(|(n, _, _)| n == "bad")
+            .expect("circuit snapshot missing for bad");
+        assert_eq!(bad_snap.1, CircuitState::Closed);
+        assert_eq!(bad_snap.2, 1, "one failure must reach the circuit breaker");
     }
 
     #[tokio::test]

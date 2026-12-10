@@ -45,6 +45,7 @@ two differ.
 | `RUSH_SEARCH_CACHE_DIR` | `.rush-cache` | SQLite cache directory. |
 | `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24 h). |
 | `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
+| `RUSH_SEARCH_CACHE_READ_CONNECTIONS` | `4` | Read-only SQLite connections on the same WAL database, selected round-robin for cache reads (clamped to `1..=16`). Writes still use the single writer connection. |
 | `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. The `.env.example` template sets `duckduckgo` instead. |
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
