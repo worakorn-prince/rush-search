@@ -11,6 +11,7 @@ pub mod categories;
 pub mod compare;
 pub mod config;
 pub mod dedup;
+pub mod doctor;
 pub mod documents;
 pub mod download;
 pub mod engines;

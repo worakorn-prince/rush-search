@@ -2,7 +2,7 @@
 //! Loads configuration, initialises tracing (stderr only), serves stdio.
 //! Optionally serves a loopback-only admin HTTP page.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rush_search::admin::{parse_admin_bind, start_admin};
 use rush_search::cache::Cache;
 use rush_search::config::{AppConfig, resolve_log_level};
@@ -16,14 +16,39 @@ use tracing_subscriber::{EnvFilter, fmt};
 struct Cli {
     #[arg(
         long,
+        global = true,
         help = "tracing log level (error, warn, info, debug, trace); overrides config/env when provided"
     )]
     log_level: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run local health checks (config, cache, keystore, engines) and exit.
+    /// Performs no network access.
+    Doctor,
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    // `doctor` is a one-shot health report: it loads the configuration itself,
+    // prints the report to stdout and exits without serving stdio.
+    if matches!(cli.command, Some(Command::Doctor)) {
+        use std::io::Write as _;
+        let report = rush_search::doctor::run_doctor();
+        print!("{}", report.format());
+        let _ = io::stdout().flush();
+        let code = report.exit_code();
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
 
     // Load configuration before initialising tracing so we can use its log level.
     let config = match AppConfig::load() {
