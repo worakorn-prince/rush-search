@@ -50,8 +50,8 @@ two differ.
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. The `.env.example` template sets `duckduckgo` instead. |
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). Not currently in the `.env.example` template. |
-| `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout for every search engine and every other HTTP request the server makes. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.1.0` | User-Agent sent by every search engine and every other HTTP request the server makes. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |
@@ -82,6 +82,18 @@ two differ.
 
 ## Configuration notes
 
+- **One loaded config reaches every component**: the server loads
+  `AppConfig` once at startup and hands that same configuration to every
+  component — the engine registry (all 11 search engines share one HTTP
+  fetcher built from the loaded timeout, User-Agent, content cap and SSRF
+  safety settings, plus the keystore at `RUSH_SEARCH_KEYSTORE_PATH`), the
+  aggregator's circuit breakers and rate limiter, the cache, the HTTP
+  fetcher/session, the browser renderer, and `paper_graph`. Values set via
+  environment therefore apply to the search engines too, not only to the
+  tools' own fetching; restart the server to apply changes. The search
+  engines' public upstream endpoints themselves are fixed (for example the
+  GitHub/OpenAlex search APIs); the configurable `*_BASE_URL` values above
+  apply to the `paper_graph` tool.
 - **Validate locally with `doctor`**: run `rush-search doctor` to check the
   loaded configuration without any network access — it reports config,
   cache, keystore, engines, browser, admin, agent, doc sandbox, and

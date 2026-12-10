@@ -370,6 +370,11 @@ impl HttpFetcher {
         }
     }
 
+    /// The full application configuration this fetcher was built from.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
     /// Validate and follow redirects manually, returning the final response.
     ///
     /// Every hop (including the first request) is checked with

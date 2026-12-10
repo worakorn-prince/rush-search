@@ -99,6 +99,16 @@ impl CircuitBreaker {
         )
     }
 
+    /// Cooldown before an open circuit allows a half-open probe.
+    pub fn cooldown(&self) -> Duration {
+        self.inner.cooldown
+    }
+
+    /// Consecutive failures that open the circuit.
+    pub fn failure_threshold(&self) -> u32 {
+        self.inner.failure_threshold
+    }
+
     /// Current state.
     pub async fn state(&self) -> CircuitState {
         *self.inner.state.read().await

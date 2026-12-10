@@ -49,12 +49,12 @@ const MACOS_BROWSER_PATHS: [&str; 4] = [
 /// Renders a page via an external Chromium-compatible browser and returns the
 /// dumped DOM as a UTF-8 string.
 ///
-/// `config` is cloned from [`AppConfig`] so the renderer carries its own
-/// browser and safety settings independent of the caller.
+/// The renderer keeps the full [`AppConfig`] it was built from so every
+/// setting (browser, safety and beyond) matches the server's real
+/// configuration instead of a reconstruction from defaults.
 #[derive(Debug, Clone)]
 pub struct BrowserRenderer {
-    config: crate::config::BrowserConfig,
-    safety: crate::config::SafetyConfig,
+    app_config: AppConfig,
     semaphore: Arc<Semaphore>,
 }
 
@@ -69,22 +69,21 @@ impl BrowserRenderer {
             .unwrap_or(usize::MAX)
             .clamp(1, 8);
         Self {
-            config: config.browser.clone(),
-            safety: config.safety.clone(),
+            app_config: config.clone(),
             semaphore: Arc::new(Semaphore::new(permits)),
         }
     }
 
     /// Whether the browser backend is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.config.enabled
+        self.app_config.browser.enabled
     }
 
     /// Whether the browser is enabled **and** an executable can be resolved.
     ///
     /// Returns `false` (never panics) when no binary is found.
     pub fn is_available(&self) -> bool {
-        if !self.config.enabled {
+        if !self.app_config.browser.enabled {
             return false;
         }
         self.resolve_executable().is_some()
@@ -94,7 +93,7 @@ impl BrowserRenderer {
     /// and its arguments. Returns `None` when no executable can be resolved.
     pub fn build_command(&self, url: &str) -> Option<(PathBuf, Vec<String>)> {
         let executable = self.resolve_executable()?;
-        let budget_ms = self.config.timeout_seconds.saturating_mul(1000) / 2;
+        let budget_ms = self.app_config.browser.timeout_seconds.saturating_mul(1000) / 2;
         let args = vec![
             "--headless=new".to_string(),
             "--disable-gpu".to_string(),
@@ -124,8 +123,8 @@ impl BrowserRenderer {
             ));
         };
 
-        let max_bytes = self.safety.max_content_chars.saturating_mul(4);
-        let timeout = std::time::Duration::from_secs(self.config.timeout_seconds);
+        let max_bytes = self.app_config.safety.max_content_chars.saturating_mul(4);
+        let timeout = std::time::Duration::from_secs(self.app_config.browser.timeout_seconds);
 
         // Bound concurrent browsers: wait for a permit before spawning and
         // hold it until this render finishes on every path (success, error
@@ -232,7 +231,7 @@ impl BrowserRenderer {
     /// Prefers `chromium_path` when set and existing, then searches `PATH` for
     /// known names, then falls back to standard Windows install paths.
     fn resolve_executable(&self) -> Option<PathBuf> {
-        if let Some(path) = &self.config.chromium_path {
+        if let Some(path) = &self.app_config.browser.chromium_path {
             if path.exists() {
                 return Some(path.clone());
             }
@@ -259,14 +258,10 @@ impl BrowserRenderer {
         None
     }
 
-    /// Build a throwaway `AppConfig`-like view exposing only safety settings
-    /// for the SSRF guard. `is_safe_url` takes `&AppConfig`; we reuse it by
-    /// constructing a minimal config.
+    /// The full [`AppConfig`] this renderer was built from, for the SSRF
+    /// guard (`is_safe_url` takes `&AppConfig`).
     fn config_for_safety(&self) -> AppConfig {
-        let mut config = AppConfig::default();
-        config.browser = self.config.clone();
-        config.safety = self.safety.clone();
-        config
+        self.app_config.clone()
     }
 }
 
@@ -366,6 +361,20 @@ mod tests {
         let result = renderer.render("http://127.0.0.1/").await;
         assert!(result.is_err());
         assert_eq!(renderer.semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn test_config_for_safety_returns_full_config() {
+        let mut config = app_config(true);
+        config.network.user_agent = "task047-browser-agent".to_string();
+        config.safety.allow_private_hosts = false;
+        config.safety.max_content_chars = 777;
+        let renderer = BrowserRenderer::new(&config);
+        let safety = renderer.config_for_safety();
+        assert_eq!(safety.network.user_agent, "task047-browser-agent");
+        assert!(!safety.safety.allow_private_hosts);
+        assert_eq!(safety.safety.max_content_chars, 777);
+        assert!(safety.browser.enabled);
     }
 
     #[test]

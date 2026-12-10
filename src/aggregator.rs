@@ -213,6 +213,11 @@ impl Aggregator {
         Arc::clone(&self.engine_stats)
     }
 
+    /// The circuit breaker for `engine`, if one was registered.
+    pub fn circuit_breaker(&self, engine: &str) -> Option<&CircuitBreaker> {
+        self.circuit_breakers.get(engine)
+    }
+
     /// Snapshot of every circuit breaker, sorted by engine name:
     /// `(engine_name, state, consecutive_failures)`.
     pub fn circuit_snapshots(&self) -> Vec<(String, CircuitState, u32)> {

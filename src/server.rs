@@ -73,7 +73,7 @@ impl AppServer {
         config: AppConfig,
         engine_stats: Arc<EngineStats>,
     ) -> Result<Self, AppError> {
-        let engine_registry = Arc::new(EngineRegistry::default_pool());
+        let engine_registry = Arc::new(EngineRegistry::pool_with_config(&config));
 
         // Create cache
         let cache = Arc::new(Cache::new(&config)?);
@@ -1325,6 +1325,37 @@ mod tests {
                 .all(|(_, state, _)| state.as_str() == "closed"),
             "fresh breakers start closed: {snapshots:?}"
         );
+    }
+
+    #[test]
+    fn test_app_server_propagates_config_to_registry_and_aggregator() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = AppConfig::default();
+        config.cache.cache_dir = temp.path().to_path_buf();
+        config.cache.prewarm_enabled = false;
+        config.keystore.path = temp.path().join("keys.json");
+        config.network.request_timeout_seconds = 9;
+        config.network.user_agent = "task047-server-agent".to_string();
+        config.health.engine_cooldown_seconds = 42;
+        config.health.engine_failure_threshold = 5;
+        let server = AppServer::new(config).expect("server builds");
+
+        assert_eq!(server.config().health.engine_cooldown_seconds, 42);
+        assert_eq!(server.config().network.request_timeout_seconds, 9);
+
+        let fetcher = server
+            .engine_registry()
+            .fetcher()
+            .expect("pool fetcher from config");
+        assert_eq!(fetcher.config().network.request_timeout_seconds, 9);
+        assert_eq!(fetcher.config().network.user_agent, "task047-server-agent");
+
+        let aggregator = server.aggregator();
+        let breaker = aggregator
+            .circuit_breaker("duckduckgo")
+            .expect("duckduckgo breaker");
+        assert_eq!(breaker.cooldown(), std::time::Duration::from_secs(42));
+        assert_eq!(breaker.failure_threshold(), 5);
     }
 
     #[test]

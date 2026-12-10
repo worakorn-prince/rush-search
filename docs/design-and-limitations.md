@@ -35,6 +35,16 @@ In pipeline terms:
 - **Cache**: fetched pages are stored in SQLite (WAL) with an FTS5 index
   kept in sync by triggers, expired by TTL and evicted LRU-style to the
   configured size cap.
+- **Configuration propagation**: `AppConfig` is loaded once at server start
+  and that single instance is passed to every component — the engine
+  registry (`EngineRegistry::pool_with_config` builds one shared
+  `HttpFetcher::from_config` plus the keystore for all 11 engines), the
+  aggregator (circuit-breaker cooldown/threshold, rate limiter), the HTTP
+  fetcher/session, the browser renderer (which keeps the full config for
+  its SSRF guard), the cache, and `paper_graph`'s base URLs. No component
+  rebuilds settings from defaults in production; `default_pool()` remains
+  only for tests and the `doctor` name check. Restarting the server is
+  required to apply changed values.
 
 ## Search pipeline
 

@@ -36,13 +36,14 @@ use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use crate::keystore::Keystore;
 use futures::stream::{FuturesUnordered, StreamExt};
-use reqwest::Client;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 /// Registry of search engines used by the aggregator.
 pub struct EngineRegistry {
     engines: Vec<Arc<dyn Engine>>,
+    fetcher: Option<Arc<HttpFetcher>>,
+    keystore: Option<Arc<Keystore>>,
 }
 
 impl Default for EngineRegistry {
@@ -56,20 +57,27 @@ impl EngineRegistry {
     pub fn new() -> Self {
         Self {
             engines: Vec::new(),
+            fetcher: None,
+            keystore: None,
         }
     }
 
     /// The default engine pool: DuckDuckGo, Bing, Mojeek (web), Wikipedia
     /// (reference), arXiv / Crossref / OpenAlex / PubMed / Semantic Scholar
     /// (academic), GitHub (code), and GDELT (news).
+    ///
+    /// Delegates to [`EngineRegistry::pool_with_config`] with the default
+    /// configuration; production code should pass the loaded configuration.
     pub fn default_pool() -> Self {
-        let config = AppConfig::default();
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("reqwest client builds");
-        let fetcher = Arc::new(HttpFetcher::new(client, &config));
+        Self::pool_with_config(&AppConfig::default())
+    }
+
+    /// Build the default engine pool from `config`: one shared
+    /// [`HttpFetcher::from_config`] (timeout, User-Agent, content cap and
+    /// SSRF safety all from `config`) and one [`Keystore`] at
+    /// `config.keystore.path` serve every engine.
+    pub fn pool_with_config(config: &AppConfig) -> Self {
+        let fetcher = Arc::new(HttpFetcher::from_config(config).expect("reqwest client builds"));
         let keystore = Arc::new(Keystore::new(config.keystore.path.clone()));
 
         let engines: Vec<Arc<dyn Engine>> = vec![
@@ -89,7 +97,23 @@ impl EngineRegistry {
             Arc::new(GdeltEngine::new(Arc::clone(&fetcher))),
         ];
 
-        Self { engines }
+        Self {
+            engines,
+            fetcher: Some(fetcher),
+            keystore: Some(keystore),
+        }
+    }
+
+    /// The shared fetcher the pool was built with, when built via
+    /// [`EngineRegistry::pool_with_config`] / [`EngineRegistry::default_pool`].
+    pub fn fetcher(&self) -> Option<&Arc<HttpFetcher>> {
+        self.fetcher.as_ref()
+    }
+
+    /// The shared keystore the pool was built with, when built via
+    /// [`EngineRegistry::pool_with_config`] / [`EngineRegistry::default_pool`].
+    pub fn keystore(&self) -> Option<&Arc<Keystore>> {
+        self.keystore.as_ref()
     }
 
     /// Register an engine at the end of the pool.
@@ -367,9 +391,7 @@ mod tests {
 
     #[test]
     fn test_register_list_get() {
-        let mut registry = EngineRegistry {
-            engines: Vec::new(),
-        };
+        let mut registry = EngineRegistry::new();
         registry.register(Arc::new(FakeEngine::new("alpha", 1)));
         registry.register(Arc::new(FakeEngine::new("beta", 2)));
         assert_eq!(registry.list(), vec!["alpha", "beta"]);
@@ -381,9 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fan_out_collects_results_and_errors() {
-        let mut registry = EngineRegistry {
-            engines: Vec::new(),
-        };
+        let mut registry = EngineRegistry::new();
         registry.register(Arc::new(FakeEngine::new("ok1", 2)));
         registry.register(Arc::new(FakeEngine::failing("bad")));
         registry.register(Arc::new(FakeEngine::new("ok2", 1)));
@@ -419,9 +439,7 @@ mod tests {
     #[tokio::test]
     async fn test_fan_out_respects_concurrency_limit() {
         let delay = Duration::from_millis(50);
-        let mut registry = EngineRegistry {
-            engines: Vec::new(),
-        };
+        let mut registry = EngineRegistry::new();
         // Track total concurrent engines across all engines (shared counter)
         let active_total = Arc::new(AtomicUsize::new(0));
         let max_concurrent = Arc::new(AtomicUsize::new(0));
@@ -452,10 +470,80 @@ mod tests {
 
     #[tokio::test]
     async fn test_fan_out_empty_registry_returns_empty() {
-        let registry = EngineRegistry {
-            engines: Vec::new(),
-        };
+        let registry = EngineRegistry::new();
         let outcomes = registry.fan_out_search("rust", 5, None, 4).await;
         assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn test_pool_with_config_propagates_network_and_safety_to_fetcher() {
+        for allow_private_hosts in [false, true] {
+            let mut config = AppConfig::default();
+            config.network.request_timeout_seconds = 7;
+            config.network.user_agent = "task047-custom-agent".to_string();
+            config.safety.max_content_chars = 12_345;
+            config.safety.allow_private_hosts = allow_private_hosts;
+            config.paper.openalex_base_url = "http://127.0.0.1:9101".to_string();
+
+            let registry = EngineRegistry::pool_with_config(&config);
+            assert_eq!(registry.len(), 11);
+
+            let fetcher = registry.fetcher().expect("pool fetcher");
+            assert_eq!(fetcher.config().network.request_timeout_seconds, 7);
+            assert_eq!(fetcher.config().network.user_agent, "task047-custom-agent");
+            assert_eq!(fetcher.config().safety.max_content_chars, 12_345);
+            assert_eq!(
+                fetcher.config().safety.allow_private_hosts,
+                allow_private_hosts
+            );
+            assert_eq!(
+                fetcher.config().paper.openalex_base_url,
+                "http://127.0.0.1:9101"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pool_fetcher_rejects_private_host_when_config_disallows() {
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = false;
+        let registry = EngineRegistry::pool_with_config(&config);
+        let fetcher = registry.fetcher().expect("pool fetcher");
+        let result = fetcher.fetch_text("http://127.0.0.1:9/").await;
+        assert!(
+            matches!(result, Err(AppError::UnsafeURLError(_))),
+            "expected UnsafeURLError from config-driven fetcher, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_pool_with_config_keystore_uses_config_path() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let path = temp.path().join("custom-keystore.json");
+        std::fs::write(&path, r#"{"task047_probe":"from-custom-path"}"#).expect("write keystore");
+
+        let mut config = AppConfig::default();
+        config.keystore.path = path;
+        let registry = EngineRegistry::pool_with_config(&config);
+        let keystore = registry.keystore().expect("pool keystore");
+        assert_eq!(
+            keystore.get("task047_probe").as_deref(),
+            Some("from-custom-path")
+        );
+    }
+
+    #[test]
+    fn test_default_pool_fetcher_uses_default_config() {
+        let registry = EngineRegistry::default_pool();
+        let fetcher = registry.fetcher().expect("pool fetcher");
+        let defaults = AppConfig::default();
+        assert_eq!(
+            fetcher.config().network.request_timeout_seconds,
+            defaults.network.request_timeout_seconds
+        );
+        assert_eq!(
+            fetcher.config().network.user_agent,
+            defaults.network.user_agent
+        );
     }
 }
