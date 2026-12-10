@@ -8,6 +8,7 @@ pub mod categories;
 pub mod compare;
 pub mod config;
 pub mod dedup;
+pub mod documents;
 pub mod download;
 pub mod engines;
 pub mod error;
@@ -32,6 +33,10 @@ pub use compare::{
 };
 pub use config::AppConfig;
 pub use dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
+pub use documents::{
+    DocKind, ReadDocOptions, ReadDocResult, detect_kind, extract_docx_text, extract_pdf_text,
+    format_read_doc, read_doc, read_doc_bytes,
+};
 pub use download::{DownloadOptions, DownloadResult, download, sanitize_filename, unique_path};
 pub use engines::EngineRegistry;
 pub use engines::base::{Engine, SearchResult, normalize_url};

@@ -1,6 +1,6 @@
 //! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
-//! `fetch_batch`, `research`, `cache_search`, `extract_structured`, `compare`, and
-//! `download` tools.
+//! `fetch_batch`, `research`, `cache_search`, `extract_structured`, `compare`, `download`,
+//! and `read_doc` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
@@ -12,6 +12,7 @@ use crate::cache_search::{
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::compare::{CompareOptions, compare, format_compare};
 use crate::config::AppConfig;
+use crate::documents::{ReadDocOptions, format_read_doc, read_doc};
 use crate::download::{DownloadOptions, download as download_file};
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
@@ -240,6 +241,20 @@ pub struct DownloadArgs {
     /// Maximum bytes to download (optional, defaults to the configured cap).
     #[serde(default)]
     pub max_bytes: Option<u64>,
+}
+
+/// Arguments for the `read_doc` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ReadDocArgs {
+    /// URL (http/https) or local file path inside the doc sandbox.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Maximum characters to return (optional, defaults to RUSH_SEARCH_MAX_CONTENT_CHARS).
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// Output format: "json" or "markdown" (default markdown).
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Result shape for `fetch` and `fetch_batch` tools.
@@ -872,6 +887,51 @@ impl AppServer {
         .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
         json_result(&result)
+    }
+
+    /// Read text from a PDF or DOCX document (URL via SSRF guard or local file in sandbox).
+    #[tool(
+        name = "read_doc",
+        description = "Use when you need to extract text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside RUSH_SEARCH_DOC_SANDBOX_DIR. Returns extracted text with size and truncation info. Not for HTML pages (use `fetch`) or binary download (use `download`)."
+    )]
+    async fn read_doc(&self, params: Parameters<ReadDocArgs>) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        let source = args.source.as_deref().unwrap_or("");
+        if source.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "source must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        if let Some(max_chars) = args.max_chars {
+            if max_chars == 0 {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    "max_chars must be at least 1 (got 0)".to_string(),
+                    None,
+                ));
+            }
+        }
+
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Markdown)?;
+
+        let fetcher = HttpFetcher::from_config(&self.config)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let options = ReadDocOptions {
+            max_chars: args.max_chars,
+        };
+        let result = read_doc(&fetcher, &self.config, source, &options)
+            .await
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        match format {
+            OutputFormat::Json => json_result(&result),
+            OutputFormat::Markdown => text_result(format_read_doc(&result, format)),
+        }
     }
 }
 

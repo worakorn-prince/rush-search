@@ -24,6 +24,8 @@ content of pages, and caches results locally.
   `meta[name]` values and microdata items from an HTML page.
 - **Compare**: fetch 2–10 URLs and compare their content — size, pairwise
   Jaccard similarity, terms shared by every page and terms unique to each page.
+- **Document reading**: extract text from PDF/DOCX documents (`read_doc`) via
+  URL (SSRF-guarded) or a local file inside the configured sandbox.
 - **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
   tool call.
 - **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
@@ -103,7 +105,7 @@ edit the lines you want the built-in defaults for.
 ### Smoke test (offline)
 
 `tests/mcp_e2e.rs` spawns the binary, performs the full handshake, checks all
-eleven tools, fetches pages from a loopback HTTP server, and verifies argument
+twelve tools, fetches pages from a loopback HTTP server, and verifies argument
 validation — with no external network access:
 
 ```powershell
@@ -125,6 +127,7 @@ validation — with no external network access:
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
 | `download` | `url`, `filename?`, `max_bytes?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, never overwrites (collisions become `name-1.ext`, `name-2.ext`, …), and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
+| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
 
 Tool argument notes:
 
@@ -135,6 +138,8 @@ Tool argument notes:
   be at least `1` when given.
 - `max_bytes` for `download` must be at least `1` and must not exceed
   `RUSH_SEARCH_MAX_DOWNLOAD_BYTES`; omitted means the configured cap. The
+- `max_chars` for `read_doc` overrides `RUSH_SEARCH_MAX_CONTENT_CHARS` for that
+  call only. Default output format is `markdown` (use `format=json` for JSON).
   `filename` argument is sanitized (last path segment, no separators, Unicode
   alphanumerics plus `.`/`-`/`_`, ≤ 100 chars).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
@@ -211,6 +216,8 @@ Tool argument notes:
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
 | `RUSH_SEARCH_DOWNLOAD_DIR` | `./downloads` | Directory the `download` tool writes into (created on demand). |
 | `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
+| `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |
+| `RUSH_SEARCH_MAX_DOC_BYTES` | `20971520` | Maximum bytes per `read_doc` call (20 MiB). |
 | `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
 | `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. |
 | `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. |
@@ -242,9 +249,9 @@ See `docs/architecture.md` for the full design.
   hostnames are not re-resolved and pinned between the check and the request,
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
-- **No PDF/DOCX reading or browser rendering yet**: `read_doc` and
-  PDF/DOCX/browser support are phase-2 scope; this MVP ships the eleven tools
-  listed above.
+- **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
+  from PDF/DOCX files; scanned PDFs without a text layer (no OCR) are not
+  supported. Browser rendering is phase-2 scope.
 - **Downloads are single-shot**: `download` only fetches files that pass the
   SSRF guard, writes them into the configured download directory and never
   resumes or retries partial transfers (no HTTP range/resume support yet).

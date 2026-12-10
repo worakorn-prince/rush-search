@@ -53,6 +53,8 @@ pub struct SafetyConfig {
     pub max_content_chars: usize,
     pub download_dir: PathBuf,
     pub max_download_bytes: u64,
+    pub doc_sandbox_dir: Option<PathBuf>,
+    pub max_doc_bytes: u64,
 }
 
 /// Agent settings.
@@ -110,6 +112,8 @@ impl Default for AppConfig {
                 max_content_chars: 100_000,
                 download_dir: PathBuf::from("./downloads"),
                 max_download_bytes: 52_428_800,
+                doc_sandbox_dir: None,
+                max_doc_bytes: 20_971_520,
             },
             agent: AgentConfig {
                 agent_backend: "off".to_string(),
@@ -239,6 +243,25 @@ impl AppConfig {
             }
             config.safety.max_download_bytes = parsed;
         }
+        if let Some(v) = get("RUSH_SEARCH_DOC_SANDBOX_DIR") {
+            let trimmed = v.trim();
+            config.safety.doc_sandbox_dir = if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            };
+        }
+        if let Some(v) = get("RUSH_SEARCH_MAX_DOC_BYTES") {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_DOC_BYTES: {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::ConfigError(
+                    "RUSH_SEARCH_MAX_DOC_BYTES must be at least 1".to_string(),
+                ));
+            }
+            config.safety.max_doc_bytes = parsed;
+        }
 
         // --- Agent ---
         if let Some(v) = get("RUSH_SEARCH_AGENT_BACKEND") {
@@ -305,6 +328,8 @@ mod tests {
             std::path::PathBuf::from("./downloads")
         );
         assert_eq!(config.safety.max_download_bytes, 52_428_800);
+        assert_eq!(config.safety.doc_sandbox_dir, None);
+        assert_eq!(config.safety.max_doc_bytes, 20_971_520);
         assert_eq!(config.agent.agent_backend, "off");
     }
 
@@ -374,6 +399,54 @@ mod tests {
         match result.err().unwrap() {
             AppError::ConfigError(msg) => {
                 assert!(msg.contains("RUSH_SEARCH_MAX_DOWNLOAD_BYTES"));
+                assert!(msg.contains("at least 1"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_doc_sandbox_dir_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_DOC_SANDBOX_DIR", "D:/rush-docs")]).into_iter(),
+        )
+        .expect("doc sandbox dir override should load");
+        assert_eq!(
+            config.safety.doc_sandbox_dir,
+            Some(std::path::PathBuf::from("D:/rush-docs"))
+        );
+    }
+
+    #[test]
+    fn test_max_doc_bytes_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_DOC_BYTES", "1048576")]).into_iter(),
+        )
+        .expect("max doc bytes override should load");
+        assert_eq!(config.safety.max_doc_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn test_invalid_max_doc_bytes_returns_app_error() {
+        let result =
+            AppConfig::from_env_vars(env_map(&[("RUSH_SEARCH_MAX_DOC_BYTES", "huge")]).into_iter());
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_MAX_DOC_BYTES"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_zero_max_doc_bytes_returns_app_error() {
+        let result =
+            AppConfig::from_env_vars(env_map(&[("RUSH_SEARCH_MAX_DOC_BYTES", "0")]).into_iter());
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_MAX_DOC_BYTES"));
                 assert!(msg.contains("at least 1"));
             }
             other => panic!("expected ConfigError, got {other:?}"),
