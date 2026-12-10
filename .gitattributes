@@ -1,0 +1,4 @@
+# Binary fixtures must never get line-ending conversion on checkout
+# (CRLF conversion corrupts PDF cross-reference offsets).
+*.pdf binary
+*.png binary

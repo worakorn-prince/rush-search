@@ -89,7 +89,7 @@ fn wait_exit(mut child: std::process::Child, timeout: Duration, rx: &mpsc::Recei
 
 #[test]
 fn mcp_search_tool_handshake() {
-    let bin = match std::env::var("CARGO_BIN_EXE_RUSH_SEARCH") {
+    let bin = match std::env::var("CARGO_BIN_EXE_rush-search") {
         Ok(b) => b,
         Err(_) => {
             let manifest_dir =
@@ -97,7 +97,11 @@ fn mcp_search_tool_handshake() {
             std::path::Path::new(&manifest_dir)
                 .join("target")
                 .join("debug")
-                .join("rush-search.exe")
+                .join(if cfg!(windows) {
+                    "rush-search.exe"
+                } else {
+                    "rush-search"
+                })
                 .to_string_lossy()
                 .into_owned()
         }

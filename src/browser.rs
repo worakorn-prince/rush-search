@@ -35,6 +35,15 @@ const WINDOWS_BROWSER_PATHS: [&str; 3] = [
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ];
 
+/// Standard macOS app-bundle locations for Chromium-compatible browsers
+/// (these are not on `PATH`, unlike on Linux/Windows).
+const MACOS_BROWSER_PATHS: [&str; 4] = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+];
+
 /// Renders a page via an external Chromium-compatible browser and returns the
 /// dumped DOM as a UTF-8 string.
 ///
@@ -191,6 +200,12 @@ impl BrowserRenderer {
             }
         }
 
+        for p in MACOS_BROWSER_PATHS {
+            if Path::new(p).exists() {
+                return Some(PathBuf::from(p));
+            }
+        }
+
         None
     }
 
@@ -240,7 +255,12 @@ mod tests {
 
     #[test]
     fn test_build_command_contains_headless_and_dump_dom() {
-        let renderer = BrowserRenderer::new(&app_config(true));
+        // Point chromium_path at this test binary (guaranteed to exist on
+        // every platform) so the test does not depend on a browser being
+        // installed on the machine running it.
+        let mut config = app_config(true);
+        config.browser.chromium_path = Some(std::env::current_exe().unwrap());
+        let renderer = BrowserRenderer::new(&config);
         let Some((_exe, args)) = renderer.build_command("https://example.com") else {
             panic!("expected a command to be built");
         };
