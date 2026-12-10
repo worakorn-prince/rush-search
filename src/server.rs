@@ -21,6 +21,9 @@ use crate::formatting::{
     OutputFormat, SearchResultView, estimate_tokens, format_fetched_page, format_search_results,
 };
 use crate::httpfetch::HttpFetcher;
+use crate::paper_graph::{
+    Direction, PaperGraphOptions, fetch_paper_graph, format_paper_graph, resolve_identifier,
+};
 use crate::ratelimit::TokenBucket;
 use crate::research::{ResearchOptions, format_research};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -253,6 +256,22 @@ pub struct ReadDocArgs {
     #[serde(default)]
     pub max_chars: Option<usize>,
     /// Output format: "json" or "markdown" (default markdown).
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Arguments for the `paper_graph` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PaperGraphArgs {
+    /// DOI, arXiv ID, OpenAlex ID, or URL of the academic work.
+    pub identifier: String,
+    /// Direction: "references", "citations", or "both" (default "both").
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// Maximum number of references/citations to return (1..=50, default 20).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -931,6 +950,72 @@ impl AppServer {
         match format {
             OutputFormat::Json => json_result(&result),
             OutputFormat::Markdown => text_result(format_read_doc(&result, format)),
+        }
+    }
+
+    /// Return the references and/or citations of an academic work via OpenAlex.
+    #[tool(
+        name = "paper_graph",
+        description = "Use when you need to see the works that cite or are cited by a DOI, arXiv ID, or OpenAlex work. Data comes from the OpenAlex API; this is not full-text search (use `search`) and not web-page metadata (use `extract_structured`). Returns JSON by default; pass format=\"markdown\" for readable text."
+    )]
+    async fn paper_graph(
+        &self,
+        params: Parameters<PaperGraphArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.identifier.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "identifier must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        let direction = match args.direction.as_deref() {
+            None | Some("") => Direction::Both,
+            Some(value) => Direction::parse_str(value).ok_or_else(|| {
+                ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    format!(
+                        "unknown direction '{value}': expected 'references', 'citations', or 'both'"
+                    ),
+                    None,
+                )
+            })?,
+        };
+
+        let limit = args.limit.unwrap_or(20);
+        if !(1..=50).contains(&limit) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                format!("limit must be between 1 and 50 (got {limit})"),
+                None,
+            ));
+        }
+
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
+
+        let resolved = resolve_identifier(&args.identifier)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32602), e.to_string(), None))?;
+
+        let options = PaperGraphOptions { limit };
+        let fetcher = HttpFetcher::from_config(&self.config)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let graph = fetch_paper_graph(
+            &fetcher,
+            &self.config.paper.openalex_base_url,
+            &resolved,
+            direction,
+            &options,
+        )
+        .await
+        .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        match format {
+            OutputFormat::Json => json_result(&graph),
+            OutputFormat::Markdown => text_result(format_paper_graph(&graph, format)),
         }
     }
 }

@@ -63,6 +63,13 @@ pub struct AgentConfig {
     pub agent_backend: String,
 }
 
+/// OpenAlex settings for the `paper_graph` tool.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperConfig {
+    /// Base URL of the OpenAlex API (env `RUSH_SEARCH_OPENALEX_BASE_URL`).
+    pub openalex_base_url: String,
+}
+
 /// Top-level application configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -74,6 +81,7 @@ pub struct AppConfig {
     pub browser: BrowserConfig,
     pub safety: SafetyConfig,
     pub agent: AgentConfig,
+    pub paper: PaperConfig,
 }
 
 impl Default for AppConfig {
@@ -117,6 +125,9 @@ impl Default for AppConfig {
             },
             agent: AgentConfig {
                 agent_backend: "off".to_string(),
+            },
+            paper: PaperConfig {
+                openalex_base_url: "https://api.openalex.org".to_string(),
             },
         }
     }
@@ -266,6 +277,14 @@ impl AppConfig {
         // --- Agent ---
         if let Some(v) = get("RUSH_SEARCH_AGENT_BACKEND") {
             config.agent.agent_backend = v;
+        }
+
+        // --- Paper / OpenAlex ---
+        if let Some(v) = get("RUSH_SEARCH_OPENALEX_BASE_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                config.paper.openalex_base_url = trimmed.to_string();
+            }
         }
 
         tracing::debug!(config = ?config, "loaded app configuration");
@@ -483,5 +502,30 @@ mod tests {
     fn test_resolve_log_level_config_is_source_of_truth_without_cli() {
         assert_eq!(resolve_log_level("debug", None), "debug");
         assert_eq!(resolve_log_level("trace", Some("")), "");
+    }
+
+    #[test]
+    fn test_paper_config_default() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.paper.openalex_base_url, "https://api.openalex.org");
+    }
+
+    #[test]
+    fn test_paper_config_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_OPENALEX_BASE_URL", "http://127.0.0.1:9000")]).into_iter(),
+        )
+        .expect("openalex base url override should load");
+        assert_eq!(config.paper.openalex_base_url, "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn test_paper_config_empty_env_keeps_default() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_OPENALEX_BASE_URL", "  ")]).into_iter(),
+        )
+        .expect("empty openalex base url should keep default");
+        assert_eq!(config.paper.openalex_base_url, "https://api.openalex.org");
     }
 }
