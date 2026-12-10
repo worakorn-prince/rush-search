@@ -3,6 +3,7 @@
 
 pub mod aggregator;
 pub mod cache;
+pub mod cache_search;
 pub mod categories;
 pub mod config;
 pub mod dedup;
@@ -21,6 +22,7 @@ pub mod url_safety;
 
 pub use aggregator::{Aggregator, AggregatorOptions, Freshness};
 pub use cache::{Cache, CacheStats, CachedPage};
+pub use cache_search::{CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached};
 pub use config::AppConfig;
 pub use dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
 pub use engines::EngineRegistry;

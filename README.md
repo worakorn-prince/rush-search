@@ -16,6 +16,8 @@ content of pages, and caches results locally.
   reader-mode extraction, content hashing and SQLite caching.
 - **Fetch batch**: concurrent multi-URL fetch (max 50 URLs).
 - **Research**: search + fetch the top results' full content in one call.
+- **Cache search**: full-text search (SQLite FTS5) the content of pages already
+  fetched and cached, with whitespace-collapsed snippets.
 - **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
   tool call.
 - **Cache**: SQLite (bundled) with FTS5, WAL, TTL expiry and size-capped LRU
@@ -95,7 +97,7 @@ edit the lines you want the built-in defaults for.
 ### Smoke test (offline)
 
 `tests/mcp_e2e.rs` spawns the binary, performs the full handshake, checks all
-seven tools, fetches pages from a loopback HTTP server, and verifies argument
+eight tools, fetches pages from a loopback HTTP server, and verifies argument
 validation — with no external network access:
 
 ```powershell
@@ -113,11 +115,13 @@ validation — with no external network access:
 | `fetch` | `url`, `max_chars?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction → cache → truncate. Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
 | `fetch_batch` | `urls` (1–50), `max_chars?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
+| `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
 
 Tool argument notes:
 
 - `max_results` for `search` defaults to `10`.
 - `max_results` for `research` defaults to `5` and must be in `1..=10`.
+- `limit` for `cache_search` defaults to `10` and must be in `1..=50`.
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
   `other`. The current engines (DuckDuckGo, Bing, Mojeek) tag every result as
@@ -219,8 +223,8 @@ See `docs/architecture.md` for the full design.
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
 - **No PDF/DOCX reading or browser rendering yet**: `read_doc`, structured
-  extraction, comparison, downloads, cache search and PDF/DOCX/browser support
-  are phase-2 scope; this MVP ships the seven tools listed above.
+  extraction, comparison, downloads and PDF/DOCX/browser support are phase-2
+  scope; this MVP ships the eight tools listed above.
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time.

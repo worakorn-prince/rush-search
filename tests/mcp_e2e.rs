@@ -280,7 +280,7 @@ const E2E_ARTICLE: &str = r#"<html>
 </body>
 </html>"#;
 
-const EXPECTED_TOOLS: [&str; 7] = [
+const EXPECTED_TOOLS: [&str; 8] = [
     "ping",
     "server_info",
     "engines",
@@ -288,6 +288,7 @@ const EXPECTED_TOOLS: [&str; 7] = [
     "fetch",
     "fetch_batch",
     "research",
+    "cache_search",
 ];
 
 #[test]
@@ -317,7 +318,8 @@ fn e2e_handshake_and_full_tool_inventory() {
     assert_eq!(
         names.len(),
         EXPECTED_TOOLS.len(),
-        "expected exactly 7 tools, got {names:?} (stderr: {stderr})"
+        "expected exactly {} tools, got {names:?} (stderr: {stderr})",
+        EXPECTED_TOOLS.len()
     );
     for expected in EXPECTED_TOOLS {
         assert!(

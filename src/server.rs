@@ -1,10 +1,13 @@
 //! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
-//! `fetch_batch`, and `research` tools.
+//! `fetch_batch`, `research`, and `cache_search` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
 use crate::aggregator::{Aggregator, AggregatorOptions};
 use crate::cache::Cache;
+use crate::cache_search::{
+    CacheSearchItem, CacheSearchOptions, format_cache_search, search_cached,
+};
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::config::AppConfig;
 use crate::engines::EngineRegistry;
@@ -182,6 +185,19 @@ pub struct ResearchArgs {
     #[serde(default)]
     pub max_chars: Option<usize>,
     /// Output format: "markdown" (default) or "json".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Arguments for the `cache_search` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CacheSearchArgs {
+    /// Text to search inside cached pages.
+    pub query: String,
+    /// Maximum results (1..=50, default 10).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -597,6 +613,64 @@ impl AppServer {
                 .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
 
         text_result(format_research(&args.query, &items, format))
+    }
+
+    /// Full-text search the content of pages already cached locally (SQLite FTS5).
+    #[tool(
+        name = "cache_search",
+        description = "Use when you want to full-text search the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages. Do not use for live web search (use `search`) or fetching a new URL (use `fetch`)."
+    )]
+    async fn cache_search(
+        &self,
+        params: Parameters<CacheSearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.query.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "query must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        let limit = args.limit.unwrap_or(10);
+        if !(1..=50).contains(&limit) {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                format!("limit must be between 1 and 50 (got {limit})"),
+                None,
+            ));
+        }
+
+        let format = parse_output_format(args.format.as_deref(), OutputFormat::Json)?;
+
+        let options = CacheSearchOptions { limit };
+        let items = search_cached(&self.cache, &args.query, &options)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        match format {
+            OutputFormat::Json => {
+                #[derive(Serialize)]
+                struct CacheSearchResponse<'a> {
+                    query: &'a str,
+                    total: usize,
+                    results: &'a [CacheSearchItem],
+                }
+
+                let response = CacheSearchResponse {
+                    query: &args.query,
+                    total: items.len(),
+                    results: &items,
+                };
+                json_result(&response)
+            }
+            OutputFormat::Markdown => text_result(format_cache_search(
+                &args.query,
+                &items,
+                OutputFormat::Markdown,
+            )),
+        }
     }
 }
 
