@@ -248,6 +248,75 @@ test("releaseBaseUrl defaults to GitHub Releases and honours the env override", 
   }
 });
 
+test("ASSETS maps darwin-x64 to the macOS Intel asset rush-search-macos-x64", () => {
+  assert.deepEqual(ASSETS["darwin-x64"], {
+    asset: "rush-search-macos-x64",
+    file: "rush-search",
+  });
+  assert.deepEqual(ASSETS["darwin-arm64"], {
+    asset: "rush-search-macos-arm64",
+    file: "rush-search",
+  });
+  assert.deepEqual(ASSETS["win32-x64"], {
+    asset: "rush-search-windows-x64.exe",
+    file: "rush-search.exe",
+  });
+  assert.deepEqual(ASSETS["linux-x64"], {
+    asset: "rush-search-linux-x64",
+    file: "rush-search",
+  });
+});
+
+test("buildReleaseUrls builds the rush-search-macos-x64 download URLs", () => {
+  const original = process.env.RUSH_SEARCH_RELEASE_BASE_URL;
+  try {
+    delete process.env.RUSH_SEARCH_RELEASE_BASE_URL;
+    const urls = buildReleaseUrls(pkg.version, ASSETS["darwin-x64"].asset);
+    assert.equal(
+      urls.assetUrl,
+      `https://github.com/worakorn-prince/rush-search/releases/download/v${pkg.version}/rush-search-macos-x64`
+    );
+    assert.equal(
+      urls.sumsUrl,
+      `https://github.com/worakorn-prince/rush-search/releases/download/v${pkg.version}/SHA256SUMS.txt`
+    );
+  } finally {
+    if (original === undefined) {
+      delete process.env.RUSH_SEARCH_RELEASE_BASE_URL;
+    } else {
+      process.env.RUSH_SEARCH_RELEASE_BASE_URL = original;
+    }
+  }
+});
+
+test("checksum lookup finds the rush-search-macos-x64 entry in SHA256SUMS.txt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rush-search-install-test-"));
+  try {
+    const file = path.join(dir, "rush-search-macos-x64");
+    const body = Buffer.from("fake rush-search macOS Intel binary\n");
+    fs.writeFileSync(file, body);
+    const sums = [
+      `${sha256Hex("windows")}  rush-search-windows-x64.exe`,
+      `${sha256Hex("linux")}  rush-search-linux-x64`,
+      `${sha256Hex("arm64")}  rush-search-macos-arm64`,
+      `${sha256Hex(body).toUpperCase()}  rush-search-macos-x64`,
+      "",
+    ].join("\n");
+    assert.equal(parseSha256Sums(sums, "rush-search-macos-x64"), sha256Hex(body));
+    assert.equal(await verifySha256File(file, sums, "rush-search-macos-x64"), sha256Hex(body));
+    const withoutMacosX64 = sums.replace(
+      "  rush-search-macos-x64\n",
+      "  rush-search-macos-x64-old\n"
+    );
+    await assert.rejects(
+      verifySha256File(file, withoutMacosX64, "rush-search-macos-x64"),
+      /no entry/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function integrationTest(name, fn) {
   test(name, async (t) => {
     if (!target) {

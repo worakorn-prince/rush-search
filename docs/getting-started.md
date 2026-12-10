@@ -221,6 +221,7 @@ Download the asset for your platform from the
 | Windows x64 | `rush-search-windows-x64.exe` |
 | Linux x64 | `rush-search-linux-x64` |
 | macOS (Apple Silicon) | `rush-search-macos-arm64` |
+| macOS Intel (x64) | `rush-search-macos-x64` |
 
 Verify integrity against `SHA256SUMS.txt` in the same release, e.g.
 `sha256sum -c SHA256SUMS.txt` (Linux/macOS) or
@@ -267,7 +268,7 @@ release assets must exist before `npm publish` works end-to-end.
 
 1. **GitHub Release (automatic):** bump `version` in `Cargo.toml` (and
    `npm/package.json`), commit, then push a tag `vX.Y.Z`. The
-   `.github/workflows/release.yml` workflow builds all three platform
+   `.github/workflows/release.yml` workflow builds all four platform
    binaries and attaches them (plus `SHA256SUMS.txt`) to a GitHub Release of
    that tag automatically — no secrets needed.
 2. **npm:** `npm login` (maintainer account that owns the `rush-search`

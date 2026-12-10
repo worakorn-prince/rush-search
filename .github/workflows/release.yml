@@ -49,9 +49,38 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
+  build-macos-x64:
+    name: Build (rush-search-macos-x64)
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, x86_64-apple-darwin target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Build release binary (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Stage asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/rush-search dist/rush-search-macos-x64
+          chmod +x dist/rush-search-macos-x64
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rush-search-macos-x64
+          path: dist/rush-search-macos-x64
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-macos-x64]
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
@@ -63,7 +92,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum rush-search-windows-x64.exe rush-search-linux-x64 rush-search-macos-arm64 > SHA256SUMS.txt
+          sha256sum rush-search-windows-x64.exe rush-search-linux-x64 rush-search-macos-arm64 rush-search-macos-x64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -la
 
@@ -74,5 +103,6 @@ jobs:
             dist/rush-search-windows-x64.exe
             dist/rush-search-linux-x64
             dist/rush-search-macos-arm64
+            dist/rush-search-macos-x64
             dist/SHA256SUMS.txt
           generate_release_notes: true
