@@ -46,7 +46,7 @@
 
 After building, the executable is at `target/release/rush-search.exe`
 (Windows) or `target/release/rush-search` (macOS/Linux).
-Full details for all three methods: [docs/getting-started.md](docs/getting-started.md).
+Full details for all install methods: [docs/getting-started.md](docs/getting-started.md).
 
 ### 🤖 1. Tell your agent to install it (recommended)
 
@@ -87,6 +87,22 @@ using the absolute-path commands in
 [Method 3 in docs/getting-started.md](docs/getting-started.md#method-3-manual-installation),
 and set up any other MCP client as described in
 [MCP Client setup](docs/getting-started.md#mcp-client-setup).
+
+### 📦 4. Prebuilt binaries & package managers (no build)
+
+- **GitHub Releases** — download the prebuilt binary for your platform from
+  <https://github.com/worakorn-prince/rush-search/releases>
+  (`rush-search-windows-x64.exe`, `rush-search-linux-x64`,
+  `rush-search-macos-arm64`; checksums in `SHA256SUMS.txt`), put it on your
+  `PATH` (or on macOS/Linux `/usr/local/bin`), and register that path with
+  your harness.
+- **npm** — run it without installing anything:
+  `npx rush-search` (the postinstall step downloads the matching prebuilt
+  binary). For MCP clients, use `{"command": "npx", "args": ["-y", "rush-search"]}`.
+- **crates.io** — `cargo install rush-search` (needs a Rust toolchain).
+
+Full details, checksum verification, and maintainer publish steps:
+[Prebuilt binaries & package managers in docs/getting-started.md](docs/getting-started.md#prebuilt-binaries--package-managers).
 
 ## ✅ Verify
 
@@ -159,7 +175,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## 📚 Documentation
 
-- [Getting started](docs/getting-started.md) — all three install methods, MCP client setup, full tool reference, offline smoke test.
+- [Getting started](docs/getting-started.md) — all install methods (agent prompt, bootstrap, manual build, prebuilt binaries/package managers), MCP client setup, full tool reference, offline smoke test.
 - [Configuration](docs/configuration.md) — every `RUSH_SEARCH_*` variable, keystore, prewarm, agent, admin, and paper-graph notes.
 - [Design & limitations](docs/design-and-limitations.md) — design/pipelines, cache, admin page, and the full known-limitations list.
 - ภาษาไทย: [README.th.md](README.th.md)

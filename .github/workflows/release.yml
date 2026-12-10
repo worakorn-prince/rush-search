@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: rush-search-windows-x64.exe
+            binary: target/release/rush-search.exe
+          - os: ubuntu-latest
+            asset: rush-search-linux-x64
+            binary: target/release/rush-search
+          - os: macos-latest
+            asset: rush-search-macos-arm64
+            binary: target/release/rush-search
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum rush-search-windows-x64.exe rush-search-linux-x64 rush-search-macos-arm64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -la
+
+      - name: Create release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rush-search-windows-x64.exe
+            dist/rush-search-linux-x64
+            dist/rush-search-macos-arm64
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

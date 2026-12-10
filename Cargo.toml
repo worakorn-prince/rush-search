@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.85"
 description = "Keyless multi-engine search, fetch and document reading MCP server"
 license = "MIT"
+repository = "https://github.com/worakorn-prince/rush-search"
+homepage = "https://github.com/worakorn-prince/rush-search"
+keywords = ["mcp", "search", "cli", "rust", "web-search"]
+categories = ["command-line-utilities"]
 readme = "README.md"
 
 [lib]

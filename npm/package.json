@@ -1,0 +1,35 @@
+{
+  "name": "rush-search",
+  "version": "0.1.0",
+  "description": "Keyless multi-engine search, fetch and document reading MCP server (npm wrapper for the prebuilt rush-search binary)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/worakorn-prince/rush-search.git"
+  },
+  "homepage": "https://github.com/worakorn-prince/rush-search#readme",
+  "bugs": {
+    "url": "https://github.com/worakorn-prince/rush-search/issues"
+  },
+  "keywords": [
+    "mcp",
+    "search",
+    "cli",
+    "rust",
+    "web-search"
+  ],
+  "bin": {
+    "rush-search": "./bin/rush-search.js"
+  },
+  "files": [
+    "bin",
+    "scripts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "scripts": {
+    "postinstall": "node scripts/install.js"
+  }
+}

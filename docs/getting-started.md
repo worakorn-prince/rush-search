@@ -206,6 +206,76 @@ Restart the harness you use and check that its MCP list shows `rush-search`
 `ping` tool; it must return `pong` for the installation to be considered
 successful.
 
+## Prebuilt binaries & package managers
+
+No Rust toolchain needed — pick any of these:
+
+### GitHub Releases (prebuilt binaries)
+
+Download the asset for your platform from the
+[releases page](https://github.com/worakorn-prince/rush-search/releases)
+(tag `v0.1.0`; newer tags follow the same names):
+
+| Platform | Asset |
+|----------|-------|
+| Windows x64 | `rush-search-windows-x64.exe` |
+| Linux x64 | `rush-search-linux-x64` |
+| macOS (Apple Silicon) | `rush-search-macos-arm64` |
+
+Verify integrity against `SHA256SUMS.txt` in the same release, e.g.
+`sha256sum -c SHA256SUMS.txt` (Linux/macOS) or
+`Get-FileHash rush-search-windows-x64.exe` (Windows). Then put the binary on
+your `PATH` (on macOS/Linux also `chmod +x rush-search-*` once) and register
+its absolute path with your harness as in
+[Step 3](#step-3-register-with-a-harness) — or simply point the harness at it.
+
+### npm (`npx rush-search`)
+
+```bash
+npx rush-search               # run the MCP server over stdio
+npm install -g rush-search    # optional global install
+```
+
+The package's postinstall step downloads the matching prebuilt binary from
+GitHub Releases into the package's `vendor/` folder; the `rush-search`
+command is a thin shim that forwards stdin/stdout/stderr (MCP stdio) and the
+exit code. For MCP clients:
+
+```json
+{
+  "mcpServers": {
+    "rush-search": { "command": "npx", "args": ["-y", "rush-search"] }
+  }
+}
+```
+
+Set `RUSH_SEARCH_BINARY` to a force a specific binary path.
+
+### crates.io (`cargo install`)
+
+```bash
+cargo install rush-search
+```
+
+Requires a Rust toolchain; installs the `rush-search` binary into your Cargo
+`bin` directory.
+
+### Publishing a release (maintainers)
+
+Order matters: the npm postinstall downloads from the GitHub Release, so the
+release assets must exist before `npm publish` works end-to-end.
+
+1. **GitHub Release (automatic):** bump `version` in `Cargo.toml` (and
+   `npm/package.json`), commit, then push a tag `vX.Y.Z`. The
+   `.github/workflows/release.yml` workflow builds all three platform
+   binaries and attaches them (plus `SHA256SUMS.txt`) to a GitHub Release of
+   that tag automatically — no secrets needed.
+2. **npm:** `npm login` (maintainer account that owns the `rush-search`
+   name), then from `npm/`: `npm publish`.
+3. **crates.io:** `cargo login` (or set `CARGO_REGISTRY_TOKEN`), then
+   `cargo publish`. Dry-run check first: `cargo publish --dry-run`
+   (Windows: `scripts\cargo.cmd publish --dry-run`).
+
 ## MCP Client setup
 
 The server communicates over stdio (JSON-RPC on stdin/stdout) and works with
