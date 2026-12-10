@@ -280,6 +280,45 @@ impl HttpFetcher {
         tracing::debug!(url, bytes = bytes.len(), "fetch_bytes: done");
         Ok(bytes.to_vec())
     }
+
+    /// Fetch `url` as raw bytes and return them together with the declared
+    /// content type, refusing bodies larger than `max_bytes`.
+    ///
+    /// Uses the same manual redirect loop as [`HttpFetcher::fetch_bytes`], so
+    /// every hop is validated by the SSRF guard before a request is sent.
+    pub async fn fetch_bytes_with_type(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), AppError> {
+        tracing::debug!(url, max_bytes, "fetch_bytes_with_type: requesting");
+        let response = self.send_with_redirects(url).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::FetchError(format!("HTTP {status} for {url}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        if let Some(length) = response.content_length() {
+            if length as usize > max_bytes {
+                return Err(AppError::FetchError(format!(
+                    "content too large: {length} bytes > {max_bytes} for {url}"
+                )));
+            }
+        }
+        let bytes = response.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(AppError::FetchError(format!(
+                "content too large: {} bytes > {max_bytes} for {url}",
+                bytes.len()
+            )));
+        }
+        tracing::debug!(url, bytes = bytes.len(), "fetch_bytes_with_type: done");
+        Ok((bytes.to_vec(), content_type))
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +542,39 @@ mod tests {
             &body,
         );
         let result = test_fetcher(100).fetch_bytes(&url, 1024).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("too large"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_bytes_with_type_returns_content_type() {
+        let body = b"binary-\x00\x01-bytes";
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: application/octet-stream"],
+            body,
+        );
+        let (got, content_type) = test_fetcher(100)
+            .fetch_bytes_with_type(&url, 1024)
+            .await
+            .expect("fetch bytes with type succeeds");
+        assert_eq!(got, body);
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_bytes_with_type_rejects_oversized_body() {
+        let body = vec![7u8; 4096];
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: application/octet-stream"],
+            &body,
+        );
+        let result = test_fetcher(100).fetch_bytes_with_type(&url, 1024).await;
         match result {
             Err(AppError::FetchError(message)) => {
                 assert!(message.contains("too large"), "got: {message}");

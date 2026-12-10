@@ -46,11 +46,13 @@ pub struct NetworkConfig {
     pub rate_limit_per_min: u32,
 }
 
-/// Safety settings (SSRF guard, content limits).
+/// Safety settings (SSRF guard, content limits, download sandbox).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SafetyConfig {
     pub allow_private_hosts: bool,
     pub max_content_chars: usize,
+    pub download_dir: PathBuf,
+    pub max_download_bytes: u64,
 }
 
 /// Agent settings.
@@ -106,6 +108,8 @@ impl Default for AppConfig {
             safety: SafetyConfig {
                 allow_private_hosts: false,
                 max_content_chars: 100_000,
+                download_dir: PathBuf::from("./downloads"),
+                max_download_bytes: 52_428_800,
             },
             agent: AgentConfig {
                 agent_backend: "off".to_string(),
@@ -221,6 +225,20 @@ impl AppConfig {
                 AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_CONTENT_CHARS: {e}"))
             })?;
         }
+        if let Some(v) = get("RUSH_SEARCH_DOWNLOAD_DIR") {
+            config.safety.download_dir = PathBuf::from(v);
+        }
+        if let Some(v) = get("RUSH_SEARCH_MAX_DOWNLOAD_BYTES") {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_DOWNLOAD_BYTES: {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::ConfigError(
+                    "RUSH_SEARCH_MAX_DOWNLOAD_BYTES must be at least 1".to_string(),
+                ));
+            }
+            config.safety.max_download_bytes = parsed;
+        }
 
         // --- Agent ---
         if let Some(v) = get("RUSH_SEARCH_AGENT_BACKEND") {
@@ -282,6 +300,11 @@ mod tests {
         assert_eq!(config.browser.timeout_seconds, 60);
         assert!(!config.safety.allow_private_hosts);
         assert_eq!(config.safety.max_content_chars, 100_000);
+        assert_eq!(
+            config.safety.download_dir,
+            std::path::PathBuf::from("./downloads")
+        );
+        assert_eq!(config.safety.max_download_bytes, 52_428_800);
         assert_eq!(config.agent.agent_backend, "off");
     }
 
@@ -305,6 +328,56 @@ mod tests {
         assert_eq!(config.agent.agent_backend, "api");
         // untouched defaults remain
         assert_eq!(config.network.request_timeout_seconds, 30);
+    }
+
+    #[test]
+    fn test_download_dir_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_DOWNLOAD_DIR", "D:/rush-downloads")]).into_iter(),
+        )
+        .expect("download dir override should load");
+        assert_eq!(
+            config.safety.download_dir,
+            std::path::PathBuf::from("D:/rush-downloads")
+        );
+    }
+
+    #[test]
+    fn test_max_download_bytes_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_DOWNLOAD_BYTES", "1048576")]).into_iter(),
+        )
+        .expect("max download bytes override should load");
+        assert_eq!(config.safety.max_download_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn test_invalid_max_download_bytes_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_DOWNLOAD_BYTES", "huge")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_MAX_DOWNLOAD_BYTES"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_zero_max_download_bytes_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_DOWNLOAD_BYTES", "0")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_MAX_DOWNLOAD_BYTES"));
+                assert!(msg.contains("at least 1"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
     }
 
     #[test]

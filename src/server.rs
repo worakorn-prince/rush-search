@@ -1,5 +1,6 @@
 //! MCP server entry: `AppServer` with `ping`, `server_info`, `engines`, `search`, `fetch`,
-//! `fetch_batch`, `research`, `cache_search`, `extract_structured`, and `compare` tools.
+//! `fetch_batch`, `research`, `cache_search`, `extract_structured`, `compare`, and
+//! `download` tools.
 //! Implemented with rmcp 3.12.1 macros (`#[tool_router]`, `#[tool_handler]`).
 
 use crate::VERSION;
@@ -11,6 +12,7 @@ use crate::cache_search::{
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::compare::{CompareOptions, compare, format_compare};
 use crate::config::AppConfig;
+use crate::download::{DownloadOptions, download as download_file};
 use crate::engines::EngineRegistry;
 use crate::error::AppError;
 use crate::fetcher::Fetcher;
@@ -225,6 +227,19 @@ pub struct CompareArgs {
     /// Output format: "json" (default) or "markdown".
     #[serde(default)]
     pub format: Option<String>,
+}
+
+/// Arguments for the `download` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DownloadArgs {
+    /// URL of the file to download.
+    pub url: String,
+    /// Optional file name to save as (sanitized; collisions get a numeric suffix).
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Maximum bytes to download (optional, defaults to the configured cap).
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 /// Result shape for `fetch` and `fetch_batch` tools.
@@ -799,6 +814,64 @@ impl AppServer {
             OutputFormat::Json => json_result(&report),
             OutputFormat::Markdown => text_result(format_compare(&report, format)),
         }
+    }
+
+    /// Download a file into the server's sandboxed download directory.
+    #[tool(
+        name = "download",
+        description = "Use when you need to save a file (not HTML) into the server's download folder. Applies the SSRF guard on every redirect hop, enforces the configured size cap (RUSH_SEARCH_MAX_DOWNLOAD_BYTES), never overwrites an existing file (collisions get a numeric suffix), and returns the absolute path, byte count, SHA-256 and content type. Do not use for web page content — use `fetch` instead."
+    )]
+    async fn download(
+        &self,
+        params: Parameters<DownloadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+
+        if args.url.trim().is_empty() {
+            return Err(ErrorData::new(
+                rmcp::model::ErrorCode(-32602),
+                "url must not be empty".to_string(),
+                None,
+            ));
+        }
+
+        if let Some(max_bytes) = args.max_bytes {
+            if max_bytes == 0 {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    "max_bytes must be at least 1 (got 0)".to_string(),
+                    None,
+                ));
+            }
+            let configured_max = self.config.safety.max_download_bytes;
+            if max_bytes > configured_max {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode(-32602),
+                    format!(
+                        "max_bytes must not exceed RUSH_SEARCH_MAX_DOWNLOAD_BYTES ({configured_max}); got {max_bytes}"
+                    ),
+                    None,
+                ));
+            }
+        }
+
+        let fetcher = HttpFetcher::from_config(&self.config)
+            .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        let options = DownloadOptions {
+            max_bytes: args.max_bytes,
+        };
+        let result = download_file(
+            &fetcher,
+            &self.config,
+            &args.url,
+            args.filename.as_deref(),
+            &options,
+        )
+        .await
+        .map_err(|e| ErrorData::new(rmcp::model::ErrorCode(-32603), e.to_string(), None))?;
+
+        json_result(&result)
     }
 }
 

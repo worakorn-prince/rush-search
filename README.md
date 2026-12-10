@@ -101,7 +101,7 @@ edit the lines you want the built-in defaults for.
 ### Smoke test (offline)
 
 `tests/mcp_e2e.rs` spawns the binary, performs the full handshake, checks all
-ten tools, fetches pages from a loopback HTTP server, and verifies argument
+eleven tools, fetches pages from a loopback HTTP server, and verifies argument
 validation — with no external network access:
 
 ```powershell
@@ -122,6 +122,7 @@ validation — with no external network access:
 | `cache_search` | `query`, `limit?` (1–50), `format?` | JSON | Full-text searches the content of pages already fetched and cached locally (SQLite FTS5). Returns only cached, unexpired pages with `url`, `title`, `content_type`, `fetched_at`, `expires_at`, `hash`, and a collapsed `snippet`. |
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
+| `download` | `url`, `filename?`, `max_bytes?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, never overwrites (collisions become `name-1.ext`, `name-2.ext`, …), and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
 
 Tool argument notes:
 
@@ -130,6 +131,10 @@ Tool argument notes:
 - `limit` for `cache_search` defaults to `10` and must be in `1..=50`.
 - `urls` for `compare` must contain `2..=10` non-blank URLs; `max_chars` must
   be at least `1` when given.
+- `max_bytes` for `download` must be at least `1` and must not exceed
+  `RUSH_SEARCH_MAX_DOWNLOAD_BYTES`; omitted means the configured cap. The
+  `filename` argument is sanitized (last path segment, no separators, Unicode
+  alphanumerics plus `.`/`-`/`_`, ≤ 100 chars).
 - `categories` accepts any of the ten `SearchCategory` values: `academic`,
   `code`, `reference`, `finance`, `security`, `gov`, `image`, `news`, `web`,
   `other`. The current engines (DuckDuckGo, Bing, Mojeek) tag every result as
@@ -199,6 +204,8 @@ Tool argument notes:
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
+| `RUSH_SEARCH_DOWNLOAD_DIR` | `./downloads` | Directory the `download` tool writes into (created on demand). |
+| `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
 | `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
 | `RUSH_SEARCH_BROWSER_HEADLESS` | `true` | Reserved for the phase-2 browser backend. |
 | `RUSH_SEARCH_BROWSER_POOL_SIZE` | `2` | Reserved for the phase-2 browser backend. |
@@ -230,9 +237,12 @@ See `docs/architecture.md` for the full design.
   hostnames are not re-resolved and pinned between the check and the request,
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
-- **No PDF/DOCX reading or browser rendering yet**: `read_doc`, downloads and
-  PDF/DOCX/browser support are phase-2 scope; this MVP ships the ten tools
+- **No PDF/DOCX reading or browser rendering yet**: `read_doc` and
+  PDF/DOCX/browser support are phase-2 scope; this MVP ships the eleven tools
   listed above.
+- **Downloads are single-shot**: `download` only fetches files that pass the
+  SSRF guard, writes them into the configured download directory and never
+  resumes or retries partial transfers (no HTTP range/resume support yet).
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time.
