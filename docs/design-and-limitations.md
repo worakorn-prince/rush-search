@@ -43,11 +43,14 @@ In pipeline terms:
 ## Fetch pipeline
 
 - **SSRF guard** (`src/url_safety.rs`, enforced again in `src/httpfetch.rs`):
-  allows only `http`/`https`; blocks loopback, private (RFC1918 + ULA),
-  link-local, reserved/multicast/unspecified/broadcast, and cloud metadata
-  endpoints (`169.254.169.254`, metadata domains). IPv4-mapped IPv6
-  (`::ffff:127.0.0.1`) and NAT64 (`64:ff9b::/96`) are normalized before the
-  check. Metadata **IP literals** (`169.254.169.254`, `…250`, `…253`) stay
+  allows only `http`/`https`; blocks loopback, private (RFC1918 + ULA +
+  CGNAT `100.64.0.0/10` + benchmarking `198.18.0.0/15` + site-local
+  `fec0::/10`), link-local, reserved/multicast/unspecified/broadcast
+  (including discard `100::/64` and Teredo `2001::/32`), and cloud metadata
+  endpoints (`169.254.169.254`, Alibaba `100.100.100.200`, metadata domains).
+  IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`), and 6to4
+  (`2002::/16`) embeddings are normalized before the check. Metadata **IP
+  literals** (`169.254.169.254`, `…250`, `…253`, `100.100.100.200`) stay
   blocked even when private hosts are allowed; metadata **domains**
   (`metadata.google.internal`, `metadata.azure.com`, …) are blocked only while
   `allow_private_hosts` is `false`.

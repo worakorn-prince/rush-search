@@ -25,7 +25,9 @@ fn is_link_local(ip: &IpAddr) -> bool {
     }
 }
 
-/// Check if an IP address is a private address (RFC 1918).
+/// Check if an IP address is a private address (RFC 1918) or another
+/// private-like special range that is only blocked while
+/// `allow_private_hosts` is false.
 fn is_private(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -41,12 +43,24 @@ fn is_private(ip: &IpAddr) -> bool {
             if v4.octets()[0] == 192 && v4.octets()[1] == 168 {
                 return true;
             }
+            // 100.64.0.0/10 (CGNAT / shared address space, RFC 6598)
+            if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) {
+                return true;
+            }
+            // 198.18.0.0/15 (benchmarking, RFC 2544)
+            if v4.octets()[0] == 198 && (18..=19).contains(&v4.octets()[1]) {
+                return true;
+            }
             false
         }
         IpAddr::V6(v6) => {
-            // Unique Local Addresses (fc00::/7) - RFC 4193
             let first = v6.segments()[0];
-            (first & 0xfe00) == 0xfc00
+            // Unique Local Addresses (fc00::/7) - RFC 4193
+            if (first & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Deprecated site-local addresses (fec0::/10) - RFC 3879
+            (first & 0xffc0) == 0xfec0
         }
     }
 }
@@ -55,17 +69,29 @@ fn is_private(ip: &IpAddr) -> bool {
 fn is_reserved_or_multicast(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
             v4.is_multicast()
                 || v4.is_broadcast()
                 || v4.is_documentation()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 0 // "this network"
-                || v4.octets()[0] >= 240 // Class E / reserved
+                || octets[0] == 0 // "this network"
+                || octets[0] >= 240 // Class E / reserved
+                // 192.0.0.0/24 (IETF Protocol Assignments): special-purpose
+                // assignments only, never ordinary public web hosts.
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // 192.88.99.0/24: former 6to4 relay anycast block, deprecated
+                // (RFC 7526) and reserved; no legitimate public hosts remain.
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
         }
         IpAddr::V6(v6) => {
+            let segments = v6.segments();
             v6.is_multicast()
                 || v6.is_unspecified()
-                || v6.segments()[0] == 0x2001 && v6.segments()[1] == 0xdb8 // documentation
+                || segments[0] == 0x2001 && segments[1] == 0xdb8 // documentation
+                // 100::/64 (discard-only prefix, RFC 6666)
+                || segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0
+                // 2001::/32 (Teredo tunneling prefix, RFC 4380)
+                || segments[0] == 0x2001 && segments[1] == 0
         }
     }
 }
@@ -75,6 +101,10 @@ fn is_metadata_endpoint(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
+            // 100.100.100.200 - Alibaba Cloud metadata endpoint
+            if octets == [100, 100, 100, 200] {
+                return true;
+            }
             // 169.254.169.254 - AWS, GCP, Azure IMDS
             // 169.254.169.250 - GCP metadata
             // 169.254.169.253 - Azure IMDS (additional)
@@ -89,10 +119,12 @@ fn is_metadata_endpoint(ip: &IpAddr) -> bool {
 
 /// Fold IPv6 addresses that embed an IPv4 address into that IPv4 address.
 ///
-/// Two encodings are handled:
+/// Three encodings are handled:
 /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) via `Ipv6Addr::to_ipv4_mapped`.
 /// - NAT64 well-known prefix `64:ff9b::/96` (RFC 6052): the last 32 bits are
 ///   the embedded IPv4 address.
+/// - 6to4 (`2002::/16`, RFC 3056): the 32 bits after the prefix (segments 1
+///   and 2) are the embedded IPv4 address.
 ///
 /// Normalizing first means loopback/link-local/private/metadata checks run
 /// against the address that will actually be reached, closing the
@@ -117,6 +149,16 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
             (segments[6] & 0x00ff) as u8,
             (segments[7] >> 8) as u8,
             (segments[7] & 0x00ff) as u8,
+        ];
+        return IpAddr::V4(Ipv4Addr::from(octets));
+    }
+    // 6to4 (2002::/16): segments 1 and 2 hold the embedded IPv4 address.
+    if segments[0] == 0x2002 {
+        let octets = [
+            (segments[1] >> 8) as u8,
+            (segments[1] & 0x00ff) as u8,
+            (segments[2] >> 8) as u8,
+            (segments[2] & 0x00ff) as u8,
         ];
         return IpAddr::V4(Ipv4Addr::from(octets));
     }
@@ -180,8 +222,8 @@ pub fn is_safe_url(url: &str, config: &AppConfig) -> Result<(), AppError> {
 
 /// Validate a single resolved IP address against safety rules.
 ///
-/// Normalizes IPv4-mapped IPv6 / NAT64 addresses before checking so wrapped
-/// loopback/link-local/private/metadata addresses cannot slip through.
+/// Normalizes IPv4-mapped IPv6 / NAT64 / 6to4 addresses before checking so
+/// wrapped loopback/link-local/private/metadata addresses cannot slip through.
 pub fn is_safe_ip(ip: &IpAddr, config: &AppConfig, context: &str) -> Result<(), AppError> {
     check_ip_safety(ip, config, context)
 }
@@ -208,8 +250,9 @@ pub fn validate_resolved_ips(
 
 /// Validate an IP address against safety rules.
 fn check_ip_safety(ip: &IpAddr, config: &AppConfig, original_url: &str) -> Result<(), AppError> {
-    // Normalize IPv4-mapped IPv6 and NAT64 addresses to plain IPv4 first so a
-    // wrapped loopback/link-local/private/metadata address cannot slip through.
+    // Normalize IPv4-mapped IPv6, NAT64, and 6to4 addresses to plain IPv4
+    // first so a wrapped loopback/link-local/private/metadata address cannot
+    // slip through.
     let normalized = normalize_ip(*ip);
     let ip = &normalized;
 
@@ -456,5 +499,96 @@ mod tests {
         assert!(is_safe_url("http://[::ffff:169.254.169.254]", &config).is_err());
         // Plain loopback is permitted when private hosts are explicitly allowed.
         assert!(is_safe_url("http://[::ffff:127.0.0.1]", &config).is_ok());
+    }
+
+    #[test]
+    fn test_unsafe_cgnat_ipv4_blocked_by_default() {
+        let config = test_config(false);
+        assert!(is_safe_url("http://100.64.0.1", &config).is_err());
+        assert!(is_safe_url("http://100.100.100.200", &config).is_err());
+        assert!(is_safe_url("https://100.127.255.254", &config).is_err());
+        // Neighbours just outside 100.64.0.0/10 stay allowed.
+        assert!(is_safe_url("http://100.63.255.255", &config).is_ok());
+        assert!(is_safe_url("http://100.128.0.1", &config).is_ok());
+    }
+
+    #[test]
+    fn test_unsafe_benchmarking_ipv4_blocked_by_default() {
+        let config = test_config(false);
+        assert!(is_safe_url("http://198.18.0.1", &config).is_err());
+        assert!(is_safe_url("https://198.19.255.254", &config).is_err());
+        // Neighbours just outside 198.18.0.0/15 stay allowed.
+        assert!(is_safe_url("http://198.17.0.1", &config).is_ok());
+        assert!(is_safe_url("http://198.20.0.1", &config).is_ok());
+    }
+
+    #[test]
+    fn test_unsafe_alibaba_metadata_blocked_even_with_allow_private() {
+        let config = test_config(false);
+        assert!(is_safe_url("http://100.100.100.200", &config).is_err());
+        let config_allow = test_config(true);
+        assert!(is_safe_url("http://100.100.100.200", &config_allow).is_err());
+        // The same endpoint reached through IPv4-mapped and 6to4 forms.
+        assert!(is_safe_url("http://[::ffff:100.100.100.200]", &config_allow).is_err());
+        assert!(is_safe_url("http://[2002:6464:64c8::]", &config_allow).is_err());
+    }
+
+    #[test]
+    fn test_unsafe_site_local_ipv6_blocked_by_default() {
+        let config = test_config(false);
+        assert!(is_safe_url("http://[fec0::1]", &config).is_err());
+        assert!(is_safe_url("https://[feff::1]", &config).is_err());
+    }
+
+    #[test]
+    fn test_unsafe_discard_and_teredo_ipv6_blocked() {
+        for allow_private in [false, true] {
+            let config = test_config(allow_private);
+            // 100::/64 discard-only prefix.
+            assert!(is_safe_url("http://[100::1]", &config).is_err());
+            // 2001::/32 Teredo prefix.
+            assert!(is_safe_url("http://[2001::1]", &config).is_err());
+            assert!(is_safe_url("http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]", &config).is_err());
+        }
+    }
+
+    #[test]
+    fn test_unsafe_6to4_embedded_ipv4_blocked() {
+        let config = test_config(false);
+        // 2002:7f00:1:: embeds 127.0.0.1
+        assert!(is_safe_url("http://[2002:7f00:1::]", &config).is_err());
+        // 2002:a00:1:: embeds 10.0.0.1
+        assert!(is_safe_url("http://[2002:a00:1::]", &config).is_err());
+        // 2002:808:808:: embeds 8.8.8.8 and must stay allowed
+        assert!(is_safe_url("http://[2002:0808:0808::]", &config).is_ok());
+    }
+
+    #[test]
+    fn test_unsafe_reserved_ipv4_special_ranges_blocked() {
+        for allow_private in [false, true] {
+            let config = test_config(allow_private);
+            // 192.0.0.0/24 IETF Protocol Assignments
+            assert!(is_safe_url("http://192.0.0.1", &config).is_err());
+            // 192.88.99.0/24 former 6to4 relay anycast block
+            assert!(is_safe_url("http://192.88.99.1", &config).is_err());
+        }
+        let config = test_config(false);
+        assert!(is_safe_url("http://192.0.1.1", &config).is_ok());
+        assert!(is_safe_url("http://192.88.100.1", &config).is_ok());
+    }
+
+    #[test]
+    fn test_allow_private_hosts_bypasses_new_private_like_ranges() {
+        let config = test_config(true);
+        assert!(is_safe_url("http://100.64.0.1", &config).is_ok());
+        assert!(is_safe_url("http://100.127.0.1", &config).is_ok());
+        assert!(is_safe_url("http://198.18.0.1", &config).is_ok());
+        assert!(is_safe_url("http://[fec0::1]", &config).is_ok());
+        // 6to4 embedding a private/loopback IPv4 is permitted here.
+        assert!(is_safe_url("http://[2002:7f00:1::]", &config).is_ok());
+        assert!(is_safe_url("http://[2002:a00:1::]", &config).is_ok());
+        // Metadata stays blocked even with the escape hatch.
+        assert!(is_safe_url("http://100.100.100.200", &config).is_err());
+        assert!(is_safe_url("http://169.254.169.254", &config).is_err());
     }
 }
