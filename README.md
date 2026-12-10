@@ -1,4 +1,6 @@
-﻿# rush-search
+﻿ภาษาไทย: [README.th.md](README.th.md)
+
+# rush-search
 
 Search MCP Server (Rust) — a keyless, multi-engine web search, page fetch, and
 research server that exposes its capabilities as tools over the Model Context
@@ -19,6 +21,9 @@ openalex, pubmed, and github.
 - **Fetch**: single-URL fetch with an SSRF guard, manual redirect validation,
   reader-mode extraction, content hashing and SQLite caching.
 - **Fetch batch**: concurrent multi-URL fetch (max 50 URLs).
+- **Browser fallback (optional, off by default)**: pages that need JavaScript
+  can be rendered with an external Chromium/Chrome/Edge binary when
+  `RUSH_SEARCH_BROWSER_ENABLED=true`.
 - **Research**: search + fetch the top results' full content in one call.
 - **Ask**: concise summary with source citations, via the configured agent
   backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`; off by default).
@@ -37,80 +42,86 @@ openalex, pubmed, and github.
 - **stdio MCP transport**: JSON-RPC over stdin/stdout; logs go to stderr only.
 - **Admin page** (loopback-only, disabled by default): status/config HTTP page on `127.0.0.1:7878`.
 
-## ติดตั้งและเริ่มใช้
+## Install & Get Started
 
-เลือกวิธีใดวิธีหนึ่งต่อไปนี้ ไฟล์ปฏิบัติการ (binary) หลัง build จะอยู่ที่
-`target/release/rush-search.exe` (Windows) หรือ
-`target/release/rush-search` (macOS/Linux)
+Choose any one of the following methods. After building, the executable is at
+`target/release/rush-search.exe` (Windows) or
+`target/release/rush-search` (macOS/Linux).
 
-### วิธีที่ 1: บอก Agent ของคุณติดตั้งให้ (แนะนำสำหรับผู้ใช้ทั่วไป)
+### Method 1: Tell your agent to install it (recommended for most users)
 
-คัดลอกข้อความด้านล่างไปวางให้ Agent ของคุณ (OpenCode / Claude Code / Codex)
-ได้ทันที:
+Copy the text below and paste it to your agent (OpenCode / Claude Code /
+Codex) as-is:
 
 ```text
-ช่วยติดตั้ง rush-search (Search MCP Server) ให้เครื่องนี้หน่อย โดยทำตามขั้นตอนต่อไปนี้ทีละขั้น:
+Please install rush-search (Search MCP Server) on this machine by following these steps in order:
 
-1. โคลนโปรเจกต์นี้ (ถ้ายังไม่มีในเครื่อง) หรือเปิดโฟลเดอร์โปรเจกต์ rush-search ที่มีอยู่
-2. Build แบบ release จากโฟลเดอร์โปรเจกต์:
+1. Clone this project (if it is not on this machine yet) or open the existing rush-search project folder.
+2. Build a release build from the project folder:
    - Windows: scripts\cargo.cmd build --release
    - macOS/Linux: cargo build --release
-3. รันตัวติดตั้ง bootstrap (แบบกดครั้งเดียว): Windows ดับเบิลคลิก bootstrap.bat หรือรัน .\bootstrap.bat; macOS/Linux รัน ./bootstrap.sh
-4. ตรวจว่า harness ที่ฉันใช้อยู่ (OpenCode / Claude Code / Codex) เห็นเซิร์ฟเวอร์ rush-search แล้ว ด้วยคำสั่ง mcp list ของ harness นั้น (เช่น opencode mcp list, claude mcp list หรือ codex mcp list)
-5. ยืนยันว่าเรียก tool ชื่อ ping ผ่าน MCP ได้สำเร็จ (ต้องตอบ pong)
-6. รายงานผลเป็นภาษาไทย: สรุปว่าขั้น build ผ่านไหม, ลงทะเบียนกับ harness ตัวไหนบ้าง, ping ผ่านไหม และถ้ามีขั้นตอนไหนติดปัญหาให้บอกสาเหตุและวิธีแก้
+3. Run the one-click bootstrap installer: on Windows double-click bootstrap.bat or run .\bootstrap.bat; on macOS/Linux run ./bootstrap.sh.
+4. Verify that the harness I am using (OpenCode / Claude Code / Codex) can see the rush-search server, using that harness's `mcp list` command (for example `opencode mcp list`, `claude mcp list`, or `codex mcp list`).
+5. Confirm that calling the MCP tool named `ping` succeeds (it must return `pong`).
+6. Report the result: whether the build passed, which harness(es) it was registered with, whether `ping` passed, and — if any step hit a problem — the cause and how to fix it.
 
-หมายเหตุ: ถ้าต้องแก้ไฟล์คอนฟิกนอกโฟลเดอร์โปรเจกต์ (เช่น คอนฟิกกลางของ OpenCode, Claude Code หรือ Codex) และ harness ขออนุญาต ให้ถามยืนยันฉันก่อนลงมือทุกครั้ง ห้ามแก้คอนฟิกนอกโปรเจกต์โดยไม่ถามก่อน
+Note: if you need to edit any configuration file outside the project folder (for example the global config of OpenCode, Claude Code, or Codex) and your harness asks for permission, ask me to confirm first before making any change. Never edit configuration outside the project without asking me first.
 ```
 
-### วิธีที่ 2: ติดตั้งผ่าน Bootstrap (กดครั้งเดียว)
+### Method 2: Install via Bootstrap (one-click)
 
-- **Windows**: ดับเบิลคลิก `bootstrap.bat` ในโฟลเดอร์รากของรีโป (หรือรัน
-  `.\bootstrap.bat` ใน PowerShell)
-- **macOS/Linux**: รัน `./bootstrap.sh` จากโฟลเดอร์รากของรีโป
-  (`chmod +x bootstrap.sh` ครั้งเดียวก่อนถ้าจำเป็น)
+- **Windows**: double-click `bootstrap.bat` in the repo root (or run
+  `.\bootstrap.bat` in PowerShell)
+- **macOS/Linux**: run `./bootstrap.sh` from the repo root
+  (`chmod +x bootstrap.sh` once first if needed)
 
-คำสั่งตรงที่เทียบเท่า: `python scripts\bootstrap.py` (Windows) /
+The equivalent direct command: `python scripts\bootstrap.py` (Windows) /
 `python3 scripts/bootstrap.py` (macOS/Linux)
 
-ตัวติดตั้งทำให้อัตโนมัติ: build แบบ release ให้ถ้ายังไม่มี binary, สร้างโฟลเดอร์
-`.rush-cache\` (แคช + keystore) และ `downloads\` ให้ถ้ายังไม่มี, แล้วลงทะเบียน
-`rush-search` เป็น MCP กลาง (global) ให้ทุก harness ที่พบในเครื่องนี้ —
-OpenCode, Claude Code และ Codex — ด้วย environment เดียวกันทุกที่:
-absolute path ของ `RUSH_SEARCH_CACHE_DIR`, `RUSH_SEARCH_DOWNLOAD_DIR`,
-`RUSH_SEARCH_DOC_SANDBOX_DIR`, `RUSH_SEARCH_KEYSTORE_PATH` และ
-`RUSH_SEARCH_LOG_LEVEL=warn` โดยจงใจไม่ตั้ง `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS`
-(ค่าเริ่มต้น `false` ปลอดภัยกว่า) รายละเอียดเฉพาะแต่ละ harness:
+The installer automatically: builds a release binary if none exists, creates
+the `.rush-cache\` (cache + keystore) and `downloads\` folders if they do not
+exist, then registers `rush-search` as a global MCP server with every harness
+found on this machine — OpenCode, Claude Code and Codex — with the same
+environment everywhere: absolute paths for `RUSH_SEARCH_CACHE_DIR`,
+`RUSH_SEARCH_DOWNLOAD_DIR`, `RUSH_SEARCH_DOC_SANDBOX_DIR`,
+`RUSH_SEARCH_KEYSTORE_PATH` and `RUSH_SEARCH_LOG_LEVEL=warn`, deliberately
+leaving `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` unset (the default `false` is
+safer). Details per harness:
 
-- **OpenCode**: รัน `opencode mcp add rush-search --global` แล้วปรับคอนฟิกกลางให้
-  บล็อก `rush-search` มี `"cwd"` เป็นโฟลเดอร์รีโปนี้, `"pool": true` และ
-  `"protocol": "legacy"` (สำรองไฟล์เดิมไว้ที่ `opencode.jsonc.bak-bootstrap` ก่อน
-  ไม่เขียนทับไฟล์สำรองเดิม และรักษาค่าคอนฟิกอื่นทั้งหมดไว้)
-- **Claude Code**: ตรวจ `claude mcp list` ก่อน แล้วลงทะเบียนระดับผู้ใช้
-  (`--scope user` ใช้ได้จากทุกโปรเจกต์) เฉพาะเมื่อยังไม่มี `rush-search`
-  (บน Windows ห่อ shim `.cmd`/`.bat` ด้วย `cmd /c` ให้อัตโนมัติ)
-- **Codex**: เขียนส่วน `[mcp_servers.rush-search]` (พร้อม `command` และ `cwd`)
-  และตารางย่อย `[mcp_servers.rush-search.env]` ลงใน `~/.codex/config.toml`
-  (สำรองไฟล์เดิมไว้ที่ `config.toml.bak-bootstrap` ก่อน ไม่เขียนทับไฟล์สำรองเดิม
-  และรักษาค่าอื่นทั้งหมดไว้) แล้วตรวจยืนยันด้วย `codex mcp list` เมื่อมี CLI
+- **OpenCode**: runs `opencode mcp add rush-search --global`, then patches
+  the global config so the `rush-search` block has `"cwd"` set to this repo
+  folder, `"pool": true` and `"protocol": "legacy"` (the original file is
+  backed up to `opencode.jsonc.bak-bootstrap` first, without overwriting an
+  existing backup, and all other config values are preserved)
+- **Claude Code**: checks `claude mcp list` first, then registers at user
+  scope (`--scope user`, usable from any project) only when `rush-search` is
+  not already registered (on Windows it automatically wraps `.cmd`/`.bat`
+  shims with `cmd /c`)
+- **Codex**: writes the `[mcp_servers.rush-search]` section (with `command`
+  and `cwd`) and the `[mcp_servers.rush-search.env]` subtable into
+  `~/.codex/config.toml` (the original file is backed up to
+  `config.toml.bak-bootstrap` first, without overwriting an existing backup,
+  and all other values are preserved), then verifies with `codex mcp list`
+  when the CLI is present
 
-การติดตั้งเป็นแบบ idempotent: รันซ้ำได้ ไม่สร้างเซิร์ฟเวอร์/ส่วน/ฟิลด์ซ้ำใน
-harness ใด ๆ ส่วน harness ที่ไม่พบในเครื่องจะถูกข้ามให้อัตโนมัติพร้อมข้อความ
-ภาษาไทยอธิบายวิธีติดตั้ง harness นั้น ๆ และการติดตั้งของ harness ที่เหลือยังสำเร็จ
+Installation is idempotent: running it again never creates duplicate
+servers/sections/fields in any harness. Harnesses that are not found on this
+machine are skipped automatically with an explanatory message, and
+installation for the remaining harnesses still succeeds.
 
-Prerequisite ขั้นต่ำ:
+Minimum prerequisites:
 
-- **Python 3** (`python` หรือตัวเรียก `py -3` บน Windows; `python3` บน
+- **Python 3** (`python`, or the `py -3` launcher on Windows; `python3` on
   macOS/Linux)
-- **โปรแกรม harness อย่างน้อยหนึ่งตัว**: OpenCode CLI (`opencode` บน `PATH`;
-  ดู https://opencode.ai/docs/) หรือ Claude Code CLI (`claude` บน `PATH`;
-  ดู https://docs.claude.com/en/docs/claude-code/setup) หรือ Codex
-  (`codex` บน `PATH` เช่น `npm install -g @openai/codex` หรือแอป Codex บนเดสก์ท็อป
-  ซึ่งมีโฟลเดอร์ `~/.codex` ให้) — เครื่องที่ไม่มี Claude Code และ/หรือ Codex ก็ใช้ได้
-  harness ที่ไม่มีจะถูกข้ามให้อัตโนมัติ
-- **Rust toolchain** เฉพาะสำหรับ build ครั้งแรก ถ้ายังไม่มี
-  `target\release\rush-search.exe` (หรือ `target/release/rush-search`
-  บน macOS/Linux)
+- **At least one harness program**: the OpenCode CLI (`opencode` on `PATH`;
+  see https://opencode.ai/docs/) or the Claude Code CLI (`claude` on `PATH`;
+  see https://docs.claude.com/en/docs/claude-code/setup) or Codex (`codex`
+  on `PATH`, e.g. `npm install -g @openai/codex`, or the Codex desktop app,
+  which provides a `~/.codex` folder) — a machine without Claude Code
+  and/or Codex still works; missing harnesses are skipped automatically
+- **A Rust toolchain** only for the first build, if
+  `target\release\rush-search.exe` (or `target/release/rush-search` on
+  macOS/Linux) does not exist yet
 
 Supported harnesses:
 
@@ -120,36 +131,36 @@ Supported harnesses:
 | Claude Code | `claude` on `PATH` | `claude mcp add --scope user --transport stdio --env ... rush-search -- <binary>` (skipped if already registered) | `claude mcp list` |
 | Codex | `codex` on `PATH`, or the `~/.codex` folder exists | patches `~/.codex/config.toml` (`[mcp_servers.rush-search]` + env subtable) | `codex mcp list` (when the CLI is present) |
 
-ตัวเลือกเสริม:
+Optional flags:
 
-- `--check` รายงานสถานะปัจจุบันต่อ harness (พบ CLI ไหม? ลงทะเบียนแล้วหรือยัง?
-  ขาดอะไร?) โดยไม่แก้ไขอะไรเลย ในโหมด `all` harness ที่ไม่พบจะถูกรายงานว่า
-  ข้ามให้ ไม่ถือเป็นข้อผิดพลาด
-- `--harness all|opencode|claude|codex` (ค่าเริ่มต้น `all` = เฉพาะ harness ที่พบ
-  ในเครื่องนี้) ถ้าระบุ harness เองแต่เครื่องไม่มี harness นั้น ตัวติดตั้งจะหยุด
-  พร้อมคำแนะนำวิธีติดตั้งเป็นภาษาไทยและ exit code 1 (เช่นเดียวกับกรณีไม่พบ
-  harness เลยสักตัวในโหมด `all`)
-- `--snippet` พิมพ์ MCP JSON มาตรฐาน
+- `--check` reports the current status per harness (CLI found? already
+  registered? what is missing?) without changing anything. In `all` mode a
+  harness that is not found is reported as skipped, not as an error.
+- `--harness all|opencode|claude|codex` (default `all` = only the harnesses
+  found on this machine). If you name a harness explicitly but this machine
+  does not have it, the installer stops with install instructions and exit
+  code 1 (the same as when no harness is found at all in `all` mode).
+- `--snippet` prints the standard MCP JSON
   (`{"mcpServers": {"rush-search": {"command": ..., "args": [], "env": {...}}}}`)
-  สำหรับคัดลอกไปวางใน harness อื่น (Cursor, VS Code, Claude Desktop, Gemini ฯลฯ)
-  แทนการเขียนลงไฟล์คอนฟิกของ harness นั้นโดยตรง
+  for copying into another harness (Cursor, VS Code, Claude Desktop,
+  Gemini, etc.) instead of writing directly to that harness's config file.
 
-วิธีถอนการติดตั้งแบบกดครั้งเดียว: ลบรายการ `rush-search` ออกจากแต่ละ harness
-ที่ลงทะเบียนไว้ — คอนฟิกกลางของ OpenCode
-(`~/.config/opencode/opencode.jsonc` รายการใต้ `mcp.servers` ตามฟอร์แมตคอนฟิก
-ของเครื่องนี้), Claude Code (`claude mcp remove rush-search`) และ Codex
-(ส่วน `[mcp_servers.rush-search]` ใน `~/.codex/config.toml`) — แล้ว restart
-harness นั้น และลบโฟลเดอร์ `.rush-cache\` กับ `downloads\` ของรีโปนี้ทิ้งได้
-ตามต้องการ
+One-click uninstall: remove the `rush-search` entry from each harness it was
+registered with — the OpenCode global config
+(`~/.config/opencode/opencode.jsonc`, the entry under `mcp.servers` in this
+machine's config format), Claude Code (`claude mcp remove rush-search`) and
+Codex (the `[mcp_servers.rush-search]` section in `~/.codex/config.toml`) —
+then restart that harness, and delete this repo's `.rush-cache\` and
+`downloads\` folders if you wish.
 
-### วิธีที่ 3: ติดตั้งเอง (Manual)
+### Method 3: Manual installation
 
-#### ขั้นที่ 1: Build แบบ release
+#### Step 1: Build a release binary
 
-ต้องมี Rust toolchain ก่อน โปรเจกต์นี้ใช้ Rust toolchain ที่ติดตั้งบน drive `D:`
-(ไม่อยู่บน system `PATH`) และ target host คือ `x86_64-pc-windows-gnu` / MinGW —
-ไม่ต้องการ MSVC, CMake หรือ NASM บน Windows ให้ใช้ wrapper script ในรีโปสำหรับ
-ทุกคำสั่ง cargo:
+A Rust toolchain is required first. This project uses the Rust toolchain
+installed on drive `D:` (not on the system `PATH`) with target host
+`x86_64-pc-windows-gnu` / MinGW — no MSVC, CMake or NASM is needed. On
+Windows, use the wrapper script in this repo for every cargo command:
 
 ```powershell
 # From the repo root (Windows):
@@ -161,19 +172,20 @@ harness นั้น และลบโฟลเดอร์ `.rush-cache\` ก�
 cargo build --release
 ```
 
-หรือตั้งค่า environment ครั้งเดียวต่อ shell บน Windows แล้วใช้ `cargo` ตรง ๆ:
+Or set up the environment once per shell on Windows, then call `cargo`
+directly:
 
 ```powershell
 . .\scripts\env.ps1
 cargo build --release
 ```
 
-หลัง build ไฟล์ปฏิบัติการจะอยู่ที่ `target\release\rush-search.exe` (Windows)
-หรือ `target/release/rush-search` (macOS/Linux)
+After building, the executable is at `target\release\rush-search.exe`
+(Windows) or `target/release/rush-search` (macOS/Linux).
 
-#### ขั้นที่ 2: สร้างไฟล์ `.env`
+#### Step 2: Create the `.env` file
 
-คัดลอกเทมเพลต `.env.example` เป็น `.env` แล้วปรับค่าเท่าที่ต้องการ:
+Copy the `.env.example` template to `.env` and adjust the values you need:
 
 ```powershell
 Copy-Item .env.example .env
@@ -183,31 +195,32 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-หมายเหตุ: `.env.example` เป็นเทมเพลตตั้งต้น ไม่ใช่ภาพสะท้อนของค่าเริ่มต้น —
-การคัดลอกจะ **ทับ** ค่าเริ่มต้นในตัวหลายค่า เช่น
-`RUSH_SEARCH_FALLBACK_ENGINES=duckduckgo` (ค่าเริ่มต้นในตัว: `mojeek`) และ
-`RUSH_SEARCH_MAX_CONTENT_CHARS=200000` (ค่าเริ่มต้นในตัว: `100000`)
-ลบหรือแก้บรรทัดที่ต้องการใช้ค่าเริ่มต้นในตัวออกได้ ดูรายละเอียดที่
-[Configuration reference](#configuration-reference)
+Note: `.env.example` is a starting template, not a mirror of the built-in
+defaults — copying it **overrides** several built-in defaults, such as
+`RUSH_SEARCH_FALLBACK_ENGINES=duckduckgo` (built-in default: `mojeek`) and
+`RUSH_SEARCH_MAX_CONTENT_CHARS=200000` (built-in default: `100000`). Delete
+or edit any line whose built-in default you want to keep. See the
+[Configuration reference](#configuration-reference) for details.
 
-#### ขั้นที่ 3: ลงทะเบียนกับ harness
+#### Step 3: Register with a harness
 
-แทน `<repo>` ในคำสั่งด้านล่างด้วย absolute path ของโฟลเดอร์โปรเจกต์นี้
-เช่น `D:\Coding_Project\rush-search` บน Windows แล้วใช้เฉพาะ harness ที่คุณใช้
+Replace `<repo>` in the commands below with the absolute path of this
+project folder, e.g. `D:\Coding_Project\rush-search` on Windows, and use
+only the harness you use.
 
-OpenCode (ลงทะเบียนแบบ global):
+OpenCode (global registration):
 
 ```powershell
 opencode mcp add rush-search --global --env RUSH_SEARCH_CACHE_DIR=<repo>\.rush-cache --env RUSH_SEARCH_DOWNLOAD_DIR=<repo>\downloads --env RUSH_SEARCH_DOC_SANDBOX_DIR=<repo>\downloads --env RUSH_SEARCH_KEYSTORE_PATH=<repo>\.rush-cache\keystore.json --env RUSH_SEARCH_LOG_LEVEL=warn -- <repo>\target\release\rush-search.exe
 ```
 
-Claude Code (ลงทะเบียนระดับผู้ใช้ `--scope user` ใช้ได้จากทุกโปรเจกต์):
+Claude Code (user-scope registration `--scope user`, usable from any project):
 
 ```powershell
 claude mcp add --scope user --transport stdio --env RUSH_SEARCH_CACHE_DIR=<repo>\.rush-cache --env RUSH_SEARCH_DOWNLOAD_DIR=<repo>\downloads --env RUSH_SEARCH_DOC_SANDBOX_DIR=<repo>\downloads --env RUSH_SEARCH_KEYSTORE_PATH=<repo>\.rush-cache\keystore.json --env RUSH_SEARCH_LOG_LEVEL=warn rush-search -- <repo>\target\release\rush-search.exe
 ```
 
-Codex (เพิ่มลงใน `~/.codex/config.toml`):
+Codex (add to `~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.rush-search]
@@ -222,21 +235,23 @@ RUSH_SEARCH_KEYSTORE_PATH = "<repo>\\.rush-cache\\keystore.json"
 RUSH_SEARCH_LOG_LEVEL = "warn"
 ```
 
-บน macOS/Linux ให้เปลี่ยนเครื่องหมาย `\` เป็น `/` และ `rush-search.exe` เป็น
-`rush-search` ในทุกคำสั่ง/ตัวอย่างด้านบน
+On macOS/Linux, replace `\` with `/` and `rush-search.exe` with
+`rush-search` in every command/example above.
 
-#### ขั้นที่ 4: ตรวจยืนยัน
+#### Step 4: Verify
 
-Restart harness ที่ใช้ แล้วตรวจว่ารายการ MCP เห็น `rush-search` ด้วยคำสั่งของ
-harness นั้น (`opencode mcp list` / `claude mcp list` / `codex mcp list`)
-จากนั้นลองเรียก tool `ping` ต้องตอบ `pong` กลับมาจึงถือว่าติดตั้งสำเร็จ
+Restart the harness you use and check that its MCP list shows `rush-search`
+(`opencode mcp list` / `claude mcp list` / `codex mcp list`). Then call the
+`ping` tool; it must return `pong` for the installation to be considered
+successful.
 
-## ตั้งค่าสำหรับ MCP Client
+## MCP Client setup
 
-เซิร์ฟเวอร์สื่อสารผ่าน stdio (JSON-RPC บน stdin/stdout) และพร้อมให้ MCP client
-ทุกตัวใช้งาน: ห้ามเขียนออก stdout นอกจากข้อความ MCP, log ทั้งหมดไป stderr
+The server communicates over stdio (JSON-RPC on stdin/stdout) and works with
+any MCP client: nothing other than MCP messages may be written to stdout,
+and all logs go to stderr.
 
-### รันเซิร์ฟเวอร์โดยตรง (stdio transport)
+### Run the server directly (stdio transport)
 
 ```powershell
 .\scripts\cargo.cmd run --release
@@ -246,10 +261,11 @@ harness นั้น (`opencode mcp list` / `claude mcp list` / `codex mcp list`
 cargo run --release
 ```
 
-### ตัวอย่างคอนฟิก JSON สำหรับ harness อื่น
+### JSON config example for other harnesses
 
-สำหรับ harness ที่ใช้ฟอร์แมต `mcpServers` มาตรฐาน ให้ชี้ client ไปที่ binary
-ที่ build แล้ว (ได้ผลลัพธ์แบบเดียวกันนี้จาก `bootstrap.py --snippet` ในวิธีที่ 2):
+For harnesses that use the standard `mcpServers` format, point the client
+at the built binary (the same snippet is produced by `bootstrap.py
+--snippet` in Method 2):
 
 ```json
 {
@@ -269,13 +285,13 @@ cargo run --release
 }
 ```
 
-### ลำดับความสำคัญของคอนฟิก
+### Configuration precedence
 
-Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults
-ดูตารางตัวแปรทั้งหมดที่
-[Configuration reference](#configuration-reference)
+Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults.
+See the full variable table in the
+[Configuration reference](#configuration-reference).
 
-## เครื่องมือ MCP (14 ตัว)
+## MCP Tools (14)
 
 | Tool | Arguments | Default format | What it does |
 |------|-----------|----------------|--------------|
@@ -315,8 +331,9 @@ Tool argument notes:
   arXiv, Crossref, OpenAlex and PubMed tag theirs as `academic`; and GitHub
   tags its results as `code`. Filtering on a category no engine produces (for
   example `news`) returns no results.
-- `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
-  (anything else is treated as `"ทั้งหมด"` / all).
+- `freshness` accepts `"วันนี้"` (today), `"สัปดาห์นี้"` (this week),
+  `"เดือนนี้"` (this month), `"ทั้งหมด"` (all); anything else is treated
+  as `"ทั้งหมด"` / all.
 - `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value
   is a validation error (`-32602`). `research` defaults to Markdown; the other
   data tools default to JSON.
@@ -332,7 +349,7 @@ validation — with no external network access:
 .\scripts\cargo.cmd test --test mcp_e2e
 ```
 
-คำสั่งพัฒนา (development) อื่น ๆ ผ่าน wrapper เดียวกัน:
+Other development commands through the same wrapper:
 
 ```powershell
 .\scripts\cargo.cmd test
@@ -354,6 +371,11 @@ validation — with no external network access:
 - **Redirects**: the HTTP client never auto-follows. Every hop (up to 5) is
   validated by the SSRF guard *before* the request is sent, including
   `301/302/303/307/308` and relative `Location` values.
+- **Browser fallback** (`src/browser.rs`, off by default): when enabled and
+  a Chromium-compatible browser is found, JavaScript pages are rendered by
+  launching the external browser. The browser follows redirects itself, so
+  the SSRF guard can only inspect the *initial* URL before launch — enable
+  this backend only for trusted URL sources.
 - **Reader-mode** (`src/reader.rs`): selects the main container
   (`main`, `article`, `[role=main]`, `#content`, `.post-content`, …), removes
   noise subtrees by tag, ARIA `role` and class token (ads, sidebar, widget,
@@ -395,6 +417,7 @@ Current mapping:
 | Key | Environment variable |
 |-----|----------------------|
 | `github_token` | `RUSH_SEARCH_GITHUB_TOKEN` |
+| `agent_api_key` | `RUSH_SEARCH_AGENT_API_KEY` |
 
 Resolution order: the environment variable wins if set and non-empty; otherwise
 the value from the keystore file is used. Secret values are never logged.
@@ -451,9 +474,26 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | LLM request timeout in seconds when `agent_backend=api`. |
-| `RUSH_SEARCH_PAPER_BASE_URL` | `https://api.openalex.org` | Base URL for the `paper_graph` tool's citation lookups. |
 | `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication; accepts loopback addresses only. |
 | `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
+
+Configuration notes:
+
+- **Keystore**: credentials live in the JSON keystore file (see
+  [Keystore](#keystore-credentials)); environment variables take precedence
+  over keystore entries, and the file is hot-reloaded when it changes.
+- **Prewarm**: with `RUSH_SEARCH_PREWARM=true` (the default) the server
+  cleans expired cache entries and enforces the size limit at startup; a
+  prewarm failure never prevents the server from starting.
+- **Agent backend**: `ask` only works when `RUSH_SEARCH_AGENT_BACKEND` is
+  `api`, `claude-code` or `codex`. The `api` backend needs an API key
+  (`RUSH_SEARCH_AGENT_API_KEY` or the keystore `agent_api_key` entry); the
+  `claude-code` / `codex` backends need that CLI on `PATH`.
+- **Admin page**: disabled by default, loopback-only and unauthenticated —
+  see [Admin page](#admin-page) below.
+- **Paper graph**: `paper_graph` looks up citations on OpenAlex; its base
+  URL is `RUSH_SEARCH_OPENALEX_BASE_URL` (default
+  `https://api.openalex.org`).
 
 ## Admin page
 
@@ -495,10 +535,27 @@ MCP Client → MCP Server (stdio) → Tool Layer
     → Formatting layer (JSON / Markdown, truncation, token estimate)
 ```
 
-See the Architecture overview above for the full design.
+In pipeline terms:
+
+- **Search**: engines are queried concurrently, results are fused with RRF,
+  deduplicated and filtered, with a per-engine circuit breaker and
+  fallback-engine rescue when primary results are empty.
+- **Fetch**: the SSRF guard runs first (for the browser fallback, only on
+  the initial URL), then cache lookup, HTTP fetching with manually
+  validated redirects, optional browser rendering, reader-mode extraction,
+  and truncation to the effective character cap.
+- **Cache**: fetched pages are stored in SQLite (WAL) with an FTS5 index
+  kept in sync by triggers, expired by TTL and evicted LRU-style to the
+  configured size cap.
 
 ## Known limitations (MVP)
 
+- **Browser fallback is off by default, and its SSRF check covers only the
+  initial URL**: JavaScript rendering requires
+  `RUSH_SEARCH_BROWSER_ENABLED=true` plus a Chromium/Chrome/Edge binary on
+  the host. The external browser follows redirects itself, so the SSRF
+  guard inspects only the initial URL before launch — enable this backend
+  only for trusted URL sources.
 - **S7 — synchronous cache in async paths**: `rusqlite` is synchronous and
   shared behind a `Mutex`; cache access can serialize under heavy concurrent
   load. Planned: `spawn_blocking` or a dedicated connection pool in a later
@@ -507,9 +564,21 @@ See the Architecture overview above for the full design.
   hostnames are not re-resolved and pinned between the check and the request,
   so a DNS-rebinding attacker with a cooperating resolver could still reach an
   internal address. Mitigation is planned for a later phase.
+- **Admin page has no authentication**: it is loopback-only and disabled by
+  default; anyone who can reach the loopback interface can read the
+  (redacted) status/config endpoints. Do not expose it beyond loopback.
+- **The `ask` agent backend needs its own credentials**: the `api` backend
+  requires an API key, and the `claude-code` / `codex` backends require that
+  CLI installed and signed in. With the default `off` backend, `ask` is
+  unavailable — use `search` or `research` for raw results.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files; scanned PDFs without a text layer (no OCR) are not
-  supported. Browser rendering is phase-2 scope.
+  supported.
+- **FTS5 does not segment Thai text written without spaces**: the FTS5
+  index tokenizes on whitespace, so Thai words written contiguously (no
+  spaces between words) are indexed as one long token. `cache_search`
+  queries for individual Thai words inside such a run may therefore miss
+  matches; queries matching the written run itself still work.
 - **Downloads are single-shot**: `download` only fetches files that pass the
   SSRF guard, writes them into the configured download directory and never
   resumes or retries partial transfers (no HTTP range/resume support yet).
@@ -525,8 +594,9 @@ See the Architecture overview above for the full design.
 
 ## Tags (GitHub Topics)
 
-รายการแท็กแนะนำสำหรับตั้งค่าเป็น GitHub Topics ให้รีโปนี้ **หลังสร้างรีโปบน
-GitHub แล้ว** (รอบนี้ยังไม่ได้ push ขึ้น GitHub และยังไม่ได้ตั้งค่าแท็กจริง):
+Suggested topics to set as GitHub Topics for this repo **after the repo is
+created on GitHub** (this repo has not been pushed to GitHub yet, and no
+topics have been applied):
 
 - `mcp`
 - `mcp-server`
