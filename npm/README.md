@@ -21,6 +21,13 @@ rush-search
 
 Requires Node.js >= 16.
 
+After downloading the prebuilt binary, the installer verifies its SHA-256
+hash against the `SHA256SUMS.txt` published with the same GitHub Release
+before using it. If the hash does not match (or the checksum file/entry
+cannot be found), the install fails, the downloaded file is deleted, and
+the binary is not used. This check is skipped only in local-copy mode
+(`RUSH_SEARCH_BINARY`).
+
 ## Use it as an MCP server
 
 Point any MCP client (OpenCode, Claude Code, Codex, Cursor, ...) at `npx`:
@@ -54,6 +61,10 @@ Or, with a global install, use the binary directly:
 - `RUSH_SEARCH_BINARY` — full path to a specific `rush-search` binary. When
   set during install, `install.js` copies that file into the package instead
   of downloading; at runtime the shim prefers it over the vendored binary.
+  Checksum verification is skipped in this local mode.
+- `RUSH_SEARCH_RELEASE_BASE_URL` — overrides the GitHub Releases download
+  base URL during install (both the binary asset and `SHA256SUMS.txt` are
+  fetched from it). Primarily used to test against a local server.
 - All `RUSH_SEARCH_*` server settings (cache dir, download dir, log level,
   ...) are passed through the MCP client's `env` block — see the
   [configuration reference](https://github.com/worakorn-prince/rush-search/blob/main/docs/configuration.md).
