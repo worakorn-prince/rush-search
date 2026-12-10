@@ -564,7 +564,15 @@ impl HttpFetcher {
                 content_type.as_deref().unwrap_or("(none)")
             )));
         }
-        let bytes = response.bytes().await?;
+        // เพดานไบต์สำหรับอ่าน body แบบสตรีมผ่าน collect_capped แทนการโหลดทั้งก้อน:
+        // ตัวอักษรหนึ่งตัวอาจใช้ถึง 4 ไบต์ใน UTF-8 ดังนั้นเพดานจึงเท่ากับ
+        // max_content_chars.saturating_mul(4) (saturating เพื่อกัน overflow)
+        // แต่มีค่าพื้นขั้นต่ำ 1 MiB (1_048_576) เพื่อไม่ตัด payload ปกติของ engines
+        // เมื่อผู้ใช้ตั้ง max_content_chars ไว้เล็กมาก เกินเพดานนี้ collect_capped
+        // คืน error "content too large" ทันที ไม่ว่าจะประกาศผ่าน Content-Length
+        // หรือมาสะสมเกินระหว่างการสตรีม
+        let max_bytes = self.max_content_chars.saturating_mul(4).max(1_048_576);
+        let bytes = Self::collect_capped(response, max_bytes, url).await?;
         let text = decode_body(&bytes, content_type.as_deref());
         let text = truncate_chars(&text, self.max_content_chars);
         tracing::debug!(
@@ -1079,6 +1087,91 @@ mod tests {
             .await
             .expect("fetch succeeds");
         assert_eq!(text, body);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_within_cap_decodes_and_truncates() {
+        let original = "สวัสดี rust rush search";
+        let (encoded, _, _) = encoding_rs::WINDOWS_874.encode(original);
+        let url = spawn_one_shot_server(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/html; charset=windows-874"],
+            &encoded,
+        );
+        // Ceiling is max(10 * 4, 1_048_576) = 1_048_576 bytes, so this small
+        // body is well within the cap and keeps the legacy behaviour:
+        // decode with the declared charset, then truncate to 10 chars.
+        let text = test_fetcher(10)
+            .fetch_text(&url)
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(text, "สวัสดี rus");
+        assert_eq!(text.chars().count(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_rejects_oversized_streamed_body_without_content_length() {
+        // With max_content_chars = 10 the byte ceiling is
+        // max(10 * 4, 1_048_576) = 1_048_576, so the body below exceeds it.
+        // No Content-Length is sent (close-delimited), so collect_capped must
+        // abort mid-stream with "content too large" instead of buffering all.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.write_all(&vec![b'a'; 1_048_576 + 65_536]);
+                let _ = stream.flush();
+            }
+        });
+        let url = format!("http://{addr}/page");
+        let started = std::time::Instant::now();
+        let result = test_fetcher(10).fetch_text(&url).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "oversized streamed body must be rejected promptly"
+        );
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("content too large"), "got: {message}");
+                assert!(message.contains("1048576"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_text_rejects_oversized_declared_content_length() {
+        // Content-Length (2 MiB) already exceeds the ceiling
+        // max(10 * 4, 1_048_576) = 1_048_576, so fetch_text must fail with
+        // "content too large" from the header alone, without waiting for the
+        // (never fully sent) body.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.write_all(b"short");
+                let _ = stream.flush();
+            }
+        });
+        let url = format!("http://{addr}/page");
+        let result = test_fetcher(10).fetch_text(&url).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("content too large"), "got: {message}");
+                assert!(message.contains("2097152"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
     }
 
     #[tokio::test]
