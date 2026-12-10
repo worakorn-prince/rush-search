@@ -8,9 +8,12 @@
 
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::url_safety::is_safe_url;
+use crate::url_safety::{is_safe_url, validate_resolved_ips};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// Maximum number of redirect hops followed for a single fetch.
@@ -24,6 +27,36 @@ const TEXT_CONTENT_TYPES: [&str; 5] = [
     "application/rss+xml",
     "application/atom+xml",
 ];
+
+/// TTL (seconds) for a pinned reqwest client before it is re-resolved.
+const PINNED_CLIENT_TTL_SECONDS: i64 = 300;
+
+/// Cached pinned reqwest client with an expiry timestamp.
+#[derive(Debug)]
+struct PinnedClientEntry {
+    client: reqwest::Client,
+    expires_at: i64,
+}
+
+/// Current time in seconds since the Unix epoch.
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Default port for a URL scheme.
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+/// Cache keyed by host+port+ip holding a pinned reqwest client with TTL.
+type PinnedClientCache = Arc<Mutex<HashMap<(String, u16, IpAddr), PinnedClientEntry>>>;
 
 /// True when a response with this `Content-Type` may be decoded as text.
 /// A missing header is treated as text (lenient); binary types are rejected.
@@ -86,6 +119,7 @@ pub struct HttpFetcher {
     client: reqwest::Client,
     max_content_chars: usize,
     config: AppConfig,
+    pinned_clients: PinnedClientCache,
 }
 
 impl HttpFetcher {
@@ -114,6 +148,7 @@ impl HttpFetcher {
             client,
             max_content_chars: config.safety.max_content_chars,
             config: config.clone(),
+            pinned_clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -145,9 +180,11 @@ impl HttpFetcher {
         let mut current = url.to_string();
         let mut current_headers = initial_headers.clone();
         for _ in 0..=MAX_REDIRECTS {
-            // Guard every hop before sending anything.
-            is_safe_url(&current, &self.config)?;
-            let mut request = self.client.get(&current);
+            // Guard every hop before sending anything and pick the client to use.
+            let parsed = Url::parse(&current)
+                .map_err(|e| AppError::FetchError(format!("invalid URL '{current}': {e}")))?;
+            let client = self.resolve_client_for(&parsed).await?;
+            let mut request = client.get(&current);
             if let Some(ref hm) = current_headers {
                 request = request.headers(hm.clone());
             }
@@ -170,20 +207,13 @@ impl HttpFetcher {
             let location = location.to_str().map_err(|e| {
                 AppError::FetchError(format!("invalid redirect location for {current}: {e}"))
             })?;
-            let base = Url::parse(&current).map_err(|e| {
-                AppError::FetchError(format!("invalid redirect base URL '{current}': {e}"))
-            })?;
-            let next = base.join(location).map_err(|e| {
+            let next = parsed.join(location).map_err(|e| {
                 AppError::FetchError(format!(
                     "invalid redirect target '{location}' from '{current}': {e}"
                 ))
             })?;
-            // Drop credential headers on cross-host/port redirects.
-            let current_url = Url::parse(&current).map_err(|e| {
-                AppError::FetchError(format!("invalid redirect base URL '{current}': {e}"))
-            })?;
-            let cross_host =
-                current_url.host_str() != next.host_str() || current_url.port() != next.port();
+            // Drop credential headers on cross-host/port redirects (TASK-017).
+            let cross_host = parsed.host_str() != next.host_str() || parsed.port() != next.port();
             if cross_host {
                 if let Some(hm) = &mut current_headers {
                     hm.retain(|name, _| {
@@ -198,6 +228,86 @@ impl HttpFetcher {
         Err(AppError::FetchError(format!(
             "too many redirects (> {MAX_REDIRECTS}) for {url}"
         )))
+    }
+
+    /// Resolve the HTTP client to use for `url`.
+    ///
+    /// For IP literals the SSRF guard runs via [`is_safe_url`] and the default
+    /// (unpinned) client is used. For domains the resolved IPs are validated
+    /// (fail closed) and a pinned client bound to the first resolved IP is
+    /// returned, cached per host+port+ip with a TTL.
+    async fn resolve_client_for(&self, url: &Url) -> Result<reqwest::Client, AppError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| AppError::FetchError(format!("URL has no host: {url}")))?;
+        let port = url
+            .port()
+            .or_else(|| default_port(url.scheme()))
+            .ok_or_else(|| AppError::FetchError(format!("unsupported scheme for {url}")))?;
+
+        // IP literal: validate with the SSRF guard, no DNS lookup, default client.
+        if matches!(
+            url.host(),
+            Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_))
+        ) {
+            is_safe_url(url.as_str(), &self.config)?;
+            return Ok(self.client.clone());
+        }
+
+        // Domain: domain-level guard (metadata domain block).
+        is_safe_url(url.as_str(), &self.config)?;
+
+        // Resolve via DNS and validate every resolved IP (fail closed).
+        let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+            AppError::FetchError(format!("DNS lookup failed for {host}:{port}: {e}"))
+        })?;
+        let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+        validate_resolved_ips(host, &ips, &self.config)?;
+
+        let ip = ips[0];
+        let cache_key = (host.to_string(), port, ip);
+
+        // Return cached pinned client if still within TTL.
+        let now = now_seconds();
+        {
+            let cache = self
+                .pinned_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.expires_at > now {
+                    return Ok(entry.client.clone());
+                }
+            }
+        }
+
+        // Build a new pinned client bound to the resolved IP so the system
+        // resolver is never consulted again for this hop.
+        let client = reqwest::Client::builder()
+            .user_agent(self.config.network.user_agent.clone())
+            .timeout(Duration::from_secs(
+                self.config.network.request_timeout_seconds,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, SocketAddr::new(ip, port))
+            .build()
+            .map_err(|e| {
+                AppError::ConfigError(format!("failed to build pinned HTTP client: {e}"))
+            })?;
+
+        let entry = PinnedClientEntry {
+            client: client.clone(),
+            expires_at: now + PINNED_CLIENT_TTL_SECONDS,
+        };
+        {
+            let mut cache = self
+                .pinned_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.insert(cache_key, entry);
+        }
+
+        Ok(client)
     }
 
     /// Build a [`HeaderMap`] from a list of `(name, value)` pairs.

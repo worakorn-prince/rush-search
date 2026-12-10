@@ -103,7 +103,7 @@ impl Fetcher {
         is_safe_url(url, &self.config)?;
 
         // 2. Check cache
-        if let Some(cached) = self.cache.get_page(url)? {
+        if let Some(cached) = self.cache.get_page_async(url).await? {
             tracing::debug!(url, "cache hit");
             let mut page = self.cached_page_to_fetched(cached);
             self.apply_limit(&mut page, max_chars);
@@ -129,7 +129,7 @@ impl Fetcher {
         page.metadata = metadata;
 
         // 7. Cache the result (untruncated, so later calls can pick another limit)
-        self.cache.put_page(&page)?;
+        self.cache.put_page_async(&page).await?;
 
         // 8. Apply the requested character limit to the returned page
         self.apply_limit(&mut page, max_chars);

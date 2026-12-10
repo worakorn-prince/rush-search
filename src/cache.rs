@@ -514,6 +514,78 @@ impl Cache {
             total_size_bytes: total_size as u64,
         })
     }
+
+    /// Async wrapper around [`Cache::get_page`].
+    pub async fn get_page_async(
+        self: &Arc<Self>,
+        url: &str,
+    ) -> Result<Option<CachedPage>, AppError> {
+        let cache = Arc::clone(self);
+        let url = url.to_string();
+        tokio::task::spawn_blocking(move || cache.get_page(&url))
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
+
+    /// Async wrapper around [`Cache::put_page`].
+    pub async fn put_page_async(self: &Arc<Self>, page: &FetchedPage) -> Result<(), AppError> {
+        let cache = Arc::clone(self);
+        let page = page.clone();
+        tokio::task::spawn_blocking(move || cache.put_page(&page))
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
+
+    /// Async wrapper around [`Cache::get_search`].
+    pub async fn get_search_async(
+        self: &Arc<Self>,
+        query: &str,
+        filters_hash: &str,
+    ) -> Result<Option<Vec<SearchResult>>, AppError> {
+        let cache = Arc::clone(self);
+        let query = query.to_string();
+        let filters_hash = filters_hash.to_string();
+        tokio::task::spawn_blocking(move || cache.get_search(&query, &filters_hash))
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
+
+    /// Async wrapper around [`Cache::put_search`].
+    pub async fn put_search_async(
+        self: &Arc<Self>,
+        query: &str,
+        filters_hash: &str,
+        results: &[SearchResult],
+    ) -> Result<(), AppError> {
+        let cache = Arc::clone(self);
+        let query = query.to_string();
+        let filters_hash = filters_hash.to_string();
+        let results = results.to_vec();
+        tokio::task::spawn_blocking(move || cache.put_search(&query, &filters_hash, &results))
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
+
+    /// Async wrapper around [`Cache::search_pages_fts`].
+    pub async fn search_pages_fts_async(
+        self: &Arc<Self>,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<CachedPage>, AppError> {
+        let cache = Arc::clone(self);
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || cache.search_pages_fts(&text, limit))
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
+
+    /// Async wrapper around [`Cache::stats`].
+    pub async fn stats_async(self: &Arc<Self>) -> Result<CacheStats, AppError> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.stats())
+            .await
+            .map_err(|e| AppError::ConfigError(format!("cache task failed: {e}")))?
+    }
 }
 
 /// Cache statistics.
@@ -886,5 +958,99 @@ mod tests {
         let cached2 = cache.get_page("https://example.com/2").unwrap().unwrap();
 
         assert_eq!(cached1.content_hash, cached2.content_hash);
+    }
+
+    #[tokio::test]
+    async fn test_cache_async_put_get_page_matches_sync() {
+        let (config, _temp) = test_config();
+        let cache = Arc::new(Cache::new(&config).unwrap());
+
+        let page = make_fetched_page("https://example.com/async1", "Async page content");
+
+        cache.put_page_async(&page).await.unwrap();
+        let cached = cache
+            .get_page_async("https://example.com/async1")
+            .await
+            .unwrap();
+        assert!(cached.is_some());
+        let cached = cached.unwrap();
+        assert_eq!(cached.url, "https://example.com/async1");
+        assert_eq!(cached.content, "Async page content");
+
+        // Verify sync read sees the same data written by async path.
+        let sync_cached = cache.get_page("https://example.com/async1").unwrap();
+        assert_eq!(sync_cached.unwrap().content, "Async page content");
+    }
+
+    #[tokio::test]
+    async fn test_cache_async_put_get_search_matches_sync() {
+        let (config, _temp) = test_config();
+        let cache = Arc::new(Cache::new(&config).unwrap());
+
+        let results = vec![make_search_result(
+            "Async Result",
+            "https://example.com/async",
+        )];
+
+        cache
+            .put_search_async("async query", "filters", &results)
+            .await
+            .unwrap();
+        let cached = cache
+            .get_search_async("async query", "filters")
+            .await
+            .unwrap();
+        assert!(cached.is_some());
+        let cached = cached.unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].title, "Async Result");
+
+        // Verify sync read sees the same data written by async path.
+        let sync_cached = cache.get_search("async query", "filters").unwrap();
+        assert_eq!(sync_cached.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cache_async_search_pages_fts_matches_sync() {
+        let (config, _temp) = test_config();
+        let cache = Arc::new(Cache::new(&config).unwrap());
+
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/fts1",
+                "async full text search",
+            ))
+            .unwrap();
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/fts2",
+                "other content",
+            ))
+            .unwrap();
+
+        let results = cache.search_pages_fts_async("full text", 10).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com/fts1");
+
+        // Verify sync read sees the same data written by async path.
+        let sync_results = cache.search_pages_fts("full text", 10).unwrap();
+        assert_eq!(sync_results.len(), 1);
+        assert_eq!(sync_results[0].url, "https://example.com/fts1");
+    }
+
+    #[tokio::test]
+    async fn test_cache_async_stats_matches_sync() {
+        let (config, _temp) = test_config();
+        let cache = Arc::new(Cache::new(&config).unwrap());
+
+        cache
+            .put_page(&make_fetched_page("https://example.com/stats", "Content"))
+            .unwrap();
+
+        let async_stats = cache.stats_async().await.unwrap();
+        let sync_stats = cache.stats().unwrap();
+        assert_eq!(async_stats.page_count, sync_stats.page_count);
+        assert_eq!(async_stats.search_count, sync_stats.search_count);
+        assert_eq!(async_stats.total_size_bytes, sync_stats.total_size_bytes);
     }
 }

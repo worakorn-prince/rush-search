@@ -8,6 +8,7 @@ use crate::cache::{Cache, CachedPage};
 use crate::error::AppError;
 use crate::formatting::{OutputFormat, estimate_tokens};
 use serde::Serialize;
+use std::sync::Arc;
 
 /// Maximum number of characters kept in a result snippet.
 const SNIPPET_MAX_CHARS: usize = 300;
@@ -58,6 +59,16 @@ pub fn search_cached(
     options: &CacheSearchOptions,
 ) -> Result<Vec<CacheSearchItem>, AppError> {
     let pages = cache.search_pages_fts(query, options.limit)?;
+    Ok(pages.into_iter().map(item_from_page).collect())
+}
+
+/// Async wrapper around [`search_cached`].
+pub async fn search_cached_async(
+    cache: &Arc<Cache>,
+    query: &str,
+    options: &CacheSearchOptions,
+) -> Result<Vec<CacheSearchItem>, AppError> {
+    let pages = cache.search_pages_fts_async(query, options.limit).await?;
     Ok(pages.into_iter().map(item_from_page).collect())
 }
 
@@ -350,5 +361,32 @@ mod tests {
         item.title = None;
         let out = format_cache_search("zorblax", &[item], OutputFormat::Markdown);
         assert!(out.contains("## https://example.com/a"), "out: {out}");
+    }
+
+    #[tokio::test]
+    async fn test_search_cached_async_maps_fields_and_respects_limit() {
+        let (config, _temp) = test_config();
+        let cache = Arc::new(Cache::new(&config).unwrap());
+
+        for i in 0..3 {
+            cache
+                .put_page(&make_page(
+                    &format!("https://example.com/{i}"),
+                    &format!("zorblax payload number {i}"),
+                    &format!("Page {i}"),
+                ))
+                .unwrap();
+        }
+
+        let options = CacheSearchOptions { limit: 2 };
+        let items = search_cached_async(&cache, "zorblax", &options)
+            .await
+            .unwrap();
+
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert!(item.url.starts_with("https://example.com/"));
+            assert!(item.title.is_some());
+        }
     }
 }

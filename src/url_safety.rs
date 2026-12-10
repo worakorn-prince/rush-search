@@ -178,6 +178,34 @@ pub fn is_safe_url(url: &str, config: &AppConfig) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Validate a single resolved IP address against safety rules.
+///
+/// Normalizes IPv4-mapped IPv6 / NAT64 addresses before checking so wrapped
+/// loopback/link-local/private/metadata addresses cannot slip through.
+pub fn is_safe_ip(ip: &IpAddr, config: &AppConfig, context: &str) -> Result<(), AppError> {
+    check_ip_safety(ip, config, context)
+}
+
+/// Validate that every resolved IP for `host` is safe (fail closed).
+///
+/// Returns an error when `ips` is empty or when any IP is unsafe. All IPs must
+/// pass for this to return `Ok`.
+pub fn validate_resolved_ips(
+    host: &str,
+    ips: &[IpAddr],
+    config: &AppConfig,
+) -> Result<(), AppError> {
+    if ips.is_empty() {
+        return Err(AppError::UnsafeURLError(format!(
+            "no IP addresses resolved for host '{host}'"
+        )));
+    }
+    for ip in ips {
+        check_ip_safety(ip, config, host)?;
+    }
+    Ok(())
+}
+
 /// Validate an IP address against safety rules.
 fn check_ip_safety(ip: &IpAddr, config: &AppConfig, original_url: &str) -> Result<(), AppError> {
     // Normalize IPv4-mapped IPv6 and NAT64 addresses to plain IPv4 first so a
