@@ -455,7 +455,14 @@ validation — with no external network access:
   cookie, newsletter, promo, banner, social, share, related, comments, scripts,
   styles, nav, header, footer, …), preserves direct text nodes, converts
   headings/paragraphs/lists/blockquotes/tables/code/images/links to Markdown,
-  and emits clean plain text for snippets.
+  and emits clean plain text for snippets. Reader and structured-data
+  extraction (`src/structured.rs`) walk the DOM on explicit stacks with a
+  hard structural nesting ceiling of 256 element levels
+  (`MAX_DOM_DEPTH`): content nested deeper is flattened to its descendant
+  text (reader) or left unattributed (structured microdata `itemprop`
+  values), and extraction always continues with following siblings
+  instead of aborting the page — so a page nested arbitrarily deep
+  cannot overflow the stack and take down the server.
 - **Truncation**: content longer than the effective character cap is cut and a
   notice stating how many characters were dropped is appended.
 
@@ -485,6 +492,17 @@ validation — with no external network access:
   because every circuit is open, it returns an "unavailable: circuit
   breakers open" error. A partial failure with at least one successful
   engine — even one returning zero results — stays `Ok`.
+- **Engine redirect unwrapping** (`unwrap_redirect_url` in
+  `src/engines/base.rs`): DuckDuckGo searches start from the first result
+  page (its request carries no `s` offset parameter; the single fetched
+  page is truncated to `max_results`), and the DuckDuckGo and Bing HTML
+  engines resolve relative/protocol-relative hrefs against the engine base
+  and unwrap their redirect wrappers (DuckDuckGo `/l/?uddg=…`, Bing
+  `/ck/a?u=…`, including the `a1`-prefixed base64url form) to the real
+  destination before URL normalisation and cross-engine dedup. At most two
+  layers are peeled, and a peeled target is accepted only when it parses
+  as `http`/`https`; otherwise the absolute, normalised wrapper URL is
+  kept. Other engines pass direct hrefs through unchanged.
 
 ## Cache
 
@@ -549,7 +567,7 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.3` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.4` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
@@ -650,6 +668,13 @@ See the Architecture overview above for the full design.
   `RUSH_SEARCH_BROWSER_ENABLED=true` plus a Chromium/Chrome/Edge binary on
   the host; `force_browser: true` forces the render per fetch call but
   falls back to the HTTP result when the browser is unavailable or fails.
+- **Deeply nested markup parses quadratically**: html5ever checks the
+  p-in-button-scope for every `<div>` start tag by scanning the
+  open-element stack, so parsing is O(depth²) in the nesting depth
+  (measured 31 s for 16k nested `<div>`s in a debug build). The
+  256-level extraction ceiling above prevents a stack overflow during
+  reader/structured extraction, but a page nested tens of thousands of
+  `<div>`s deep can still take a long time just to parse.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files. PDF text decoding is font-aware: the current font is
   tracked per page (`Tf`, with Resources inherited through the page tree and

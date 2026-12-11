@@ -108,7 +108,10 @@ In pipeline terms:
   read/write errors degrade to a miss / skipped store instead of failing
   the search. Entries use the same `cache_ttl_seconds` TTL as pages.
 - **Engine redirect unwrapping** (`unwrap_redirect_url` in
-  `src/engines/base.rs`): the DuckDuckGo and Bing HTML engines resolve
+  `src/engines/base.rs`): DuckDuckGo searches start from the first result
+  page (its request carries no `s` offset parameter; the single fetched
+  page is truncated to `max_results`), and the DuckDuckGo and Bing HTML
+  engines resolve
   relative/protocol-relative hrefs against the engine base and unwrap
   their redirect wrappers (DuckDuckGo `/l/?uddg=…`, Bing `/ck/a?u=…`,
   including the `a1`-prefixed base64url form) to the real destination
@@ -315,6 +318,13 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   instances over one database file in a single process may drift from the
   database until enforcement resyncs (over-cap) or the next startup seeds
   it again. The server runs a single instance.
+- **Deeply nested markup parses quadratically**: html5ever checks the
+  p-in-button-scope for every `<div>` start tag by scanning the
+  open-element stack, so parsing is O(depth²) in the nesting depth
+  (measured 31 s for 16k nested `<div>`s in a debug build). The
+  256-level extraction ceiling above prevents a stack overflow during
+  reader/structured extraction, but a page nested tens of thousands of
+  `<div>`s deep can still take a long time just to parse.
 - **The `ask` agent backend needs its own credentials**: the `api` backend
   requires an API key, and the `claude-code` / `codex` backends require that
   CLI installed and signed in. With the default `off` backend, `ask` is

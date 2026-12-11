@@ -200,7 +200,7 @@ impl Default for AppConfig {
             },
             network: NetworkConfig {
                 request_timeout_seconds: 30,
-                user_agent: "rush-search/0.2.3".to_string(),
+                user_agent: "rush-search/0.2.4".to_string(),
                 max_concurrent_fetch: 8,
                 rate_limit_per_min: 60,
             },
@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(config.health.engine_cooldown_seconds, 300);
         assert_eq!(config.health.engine_failure_threshold, 3);
         assert_eq!(config.network.request_timeout_seconds, 30);
-        assert_eq!(config.network.user_agent, "rush-search/0.2.3");
+        assert_eq!(config.network.user_agent, "rush-search/0.2.4");
         assert_eq!(config.network.max_concurrent_fetch, 8);
         assert_eq!(config.network.rate_limit_per_min, 60);
         assert!(!config.browser.enabled);

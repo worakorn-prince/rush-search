@@ -1,6 +1,6 @@
 [package]
 name = "rush-search"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.85"
 description = "Keyless multi-engine search, fetch and document reading MCP server"

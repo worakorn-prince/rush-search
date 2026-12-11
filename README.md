@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml"><img src="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.2.3-blue?style=flat-square" alt="Version v0.2.3">
+  <img src="https://img.shields.io/badge/version-v0.2.4-blue?style=flat-square" alt="Version v0.2.4">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform Windows, macOS, Linux">
   <img src="https://img.shields.io/badge/transport-MCP%20stdio-orange?style=flat-square" alt="Transport MCP stdio">
