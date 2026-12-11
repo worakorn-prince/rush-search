@@ -222,7 +222,9 @@ do not measure the quality of any real search engine.
   `Err` for unreadable payloads (malformed JSON/XML, missing main
   structure, CAPTCHA/blocked page) and `Ok(empty)` only for a recognised
   response with no results, so the aggregator records parse failures in
-  stats/circuit breakers rather than counting them as empty successes.
+  stats/circuit breakers rather than counting them as empty successes. The
+  OpenAlex engine additionally passes a `select=` parameter listing exactly
+  the fields its parser reads, restricting the payload to what parsing needs.
 - **Browser fallback** (`src/browser.rs`, off by default): when enabled and
   a Chromium-compatible browser is found, JavaScript pages are rendered by
   launching the external browser — automatically for HTML that extracts to
@@ -338,8 +340,11 @@ do not measure the quality of any real search engine.
   `arxiv.org/abs` URL) map to the version-less DOI
   `10.48550/arXiv.<id>`. When a references/citations side comes back empty from
   OpenAlex, Semantic Scholar fills it; sides that stay empty keep their
-  original warnings. Fallback requests run under their own timeout so a
-  hanging fallback source cannot stall the whole call.
+  original warnings. Each side is capped at the requested `limit`; when a
+  side exceeds it the result reports `truncated: true` (the Markdown form
+  adds a "Results truncated to the requested limit" note). Fallback requests
+  run under their own timeout so a hanging fallback source cannot stall
+  the whole call.
 
 ## Admin page
 

@@ -222,7 +222,7 @@ No Rust toolchain needed — pick any of these:
 
 Download the asset for your platform from the
 [releases page](https://github.com/worakorn-prince/rush-search/releases)
-(tag `v0.2.4`; newer tags follow the same names):
+(tag `v0.3.0`; newer tags follow the same names):
 
 | Platform | Asset |
 |----------|-------|

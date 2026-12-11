@@ -52,7 +52,7 @@ two differ.
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout for every search engine and every other HTTP request the server makes. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.4` | User-Agent sent by every search engine and every other HTTP request the server makes. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.3.0` | User-Agent sent by every search engine and every other HTTP request the server makes. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |
@@ -153,7 +153,10 @@ The keystore holds `key → value` string pairs in a JSON file (default
 `.rush-cache/keystore.json`, configurable via `RUSH_SEARCH_KEYSTORE_PATH`). The
 file is hot-reloaded automatically when its modification time changes, and is
 written atomically (temp file + rename) so a crash never leaves a half-written
-file.
+file. Writes are fail-closed: `set` re-reads and parses the file on disk
+before merging and, if it exists but is unreadable or invalid JSON, returns
+an error leaving the file untouched; on Unix the written file is created
+with mode `0600` (new parent directories `0700`).
 
 Current mapping:
 
