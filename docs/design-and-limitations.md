@@ -177,11 +177,23 @@ In pipeline terms:
   `browser.pool_size`, clamped to 1..=8. The browser follows redirects
   itself, so the SSRF guard can only inspect the *initial* URL before
   launch — enable this backend only for trusted URL sources.
-- **Reader-mode** (`src/reader.rs`): selects the main container
-  (`main`, `article`, `[role=main]`, `#content`, `.post-content`, …), removes
-  noise subtrees by tag, ARIA `role` and class token (ads, sidebar, widget,
+- **Reader-mode** (`src/reader.rs`): selects the main containers — every
+  non-overlapping `main`/`article`/`[role=main]` match in document order
+  (a match nested inside an already-selected container is dropped because
+  the outer element already covers it), else the first `#content` /
+  `.post-content` / … match, else `<body>`; several containers are joined
+  with a blank line in both Markdown and plain text. It removes noise
+  subtrees by tag, ARIA `role` and class token (ads, sidebar, widget,
   cookie, newsletter, promo, banner, social, share, related, comments, scripts,
-  styles, nav, header, footer, …), preserves direct text nodes, converts
+  styles, nav, header, footer, …), preserves direct text nodes, treats
+  `<form>` as a transparent container (only its controls —
+  `input`/`button`/`select`/`option`/`textarea` — and `label` are skipped,
+  so form-wrapped content survives), groups consecutive inline siblings
+  (text, `a`, `strong`/`b`, `em`/`i`, `code`, `span`, …) under generic
+  containers into a single paragraph with their original spacing, resolves
+  relative link `href`s and image `src`s against the page URL (absolute
+  values with a non-http/https scheme, fragment-only values, and values
+  under an unparseable base URL are kept verbatim), converts
   headings/paragraphs/lists/blockquotes/tables/code/images/links to Markdown,
   and emits clean plain text for snippets. Reader and structured-data
   extraction (`src/structured.rs`) walk the DOM on explicit stacks with a

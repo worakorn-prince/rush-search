@@ -6,6 +6,7 @@
 
 use crate::error::AppError;
 use scraper::{ElementRef, Html, Selector};
+use url::Url;
 
 /// Maximum element nesting interpreted structurally during extraction.
 ///
@@ -34,7 +35,7 @@ pub struct ReaderOutput {
 /// 3. Find the main content container using a priority list of selectors.
 /// 4. Fall back to `<body>` if no specific container found.
 /// 5. Convert remaining HTML to Markdown.
-pub fn extract_main_content(html: &str, _url: &str) -> Result<ReaderOutput, AppError> {
+pub fn extract_main_content(html: &str, url: &str) -> Result<ReaderOutput, AppError> {
     // Parse once and work on the resulting tree directly: noise
     // subtrees are skipped during traversal, so there is no need to
     // serialize and re-parse the document (which also multiplied the
@@ -44,19 +45,27 @@ pub fn extract_main_content(html: &str, _url: &str) -> Result<ReaderOutput, AppE
     // Extract title from <title> tag first
     let title = extract_title(&document);
 
-    // Find main content container
-    let container = find_main_content(&document);
+    // Find main content containers (possibly several structural ones).
+    let containers = find_main_content(&document);
 
-    // Convert to markdown
-    let markdown = element_tree_to_markdown(container);
-
-    // Also extract plain text content (for search snippets etc.)
-    let content = normalized_filtered_text(&container);
+    let base_url = Url::parse(url).ok();
+    let mut markdown_parts: Vec<String> = Vec::new();
+    let mut content_parts: Vec<String> = Vec::new();
+    for container in containers {
+        let markdown = element_tree_to_markdown(container, base_url.as_ref());
+        if !markdown.is_empty() {
+            markdown_parts.push(markdown);
+        }
+        let text = normalized_filtered_text(&container);
+        if !text.is_empty() {
+            content_parts.push(text);
+        }
+    }
 
     Ok(ReaderOutput {
         title,
-        content,
-        markdown,
+        content: content_parts.join("\n\n"),
+        markdown: markdown_parts.join("\n\n"),
     })
 }
 
@@ -95,7 +104,6 @@ fn is_noise_tag(tag: &str) -> bool {
             | "iframe"
             | "svg"
             | "canvas"
-            | "form"
             | "input"
             | "button"
             | "select"
@@ -240,16 +248,45 @@ fn element_text_filtered(element: &ElementRef) -> String {
     out
 }
 
-/// Find the main content container using heuristic selectors.
+/// Find the main content containers using heuristic selectors.
+///
+/// Structural containers (`main`, `article`, `[role="main"]`) are all
+/// collected in document order, except matches nested inside an
+/// already-selected structural container (the outer element already
+/// covers their content). When no structural container exists, the
+/// first match of the specific selectors below wins, then `<body>`,
+/// then the whole document.
 ///
 /// Noise removal happens during traversal (`is_noise_element_value`),
-/// so the selected element is used as-is.
-fn find_main_content<'a>(document: &'a Html) -> ElementRef<'a> {
-    // Priority list of selectors for main content areas
+/// so the selected elements are used as-is.
+fn find_main_content<'a>(document: &'a Html) -> Vec<ElementRef<'a>> {
+    let root = document.root_element();
+    let mut selected: Vec<ElementRef<'a>> = Vec::new();
+    let mut stack: Vec<(_, bool)> = vec![(*root, false)];
+    while let Some((node, inside_selected)) = stack.pop() {
+        let mut child_inside = inside_selected;
+        if let Some(element_value) = node.value().as_element() {
+            let is_structural = matches!(element_value.name(), "main" | "article")
+                || element_value.attr("role") == Some("main");
+            if is_structural && !inside_selected {
+                if let Some(element_ref) = ElementRef::wrap(node) {
+                    selected.push(element_ref);
+                    child_inside = true;
+                }
+            }
+        }
+        let mut children: Vec<_> = node.children().collect();
+        children.reverse();
+        for child in children {
+            stack.push((child, child_inside));
+        }
+    }
+    if !selected.is_empty() {
+        return selected;
+    }
+
+    // Priority list of specific selectors for main content areas
     let content_selectors = [
-        "main",
-        "article",
-        "[role=\"main\"]",
         "#content",
         "#main",
         "#main-content",
@@ -271,7 +308,7 @@ fn find_main_content<'a>(document: &'a Html) -> ElementRef<'a> {
     for selector_str in &content_selectors {
         if let Ok(selector) = Selector::parse(selector_str) {
             if let Some(element) = document.select(&selector).next() {
-                return element;
+                return vec![element];
             }
         }
     }
@@ -279,23 +316,30 @@ fn find_main_content<'a>(document: &'a Html) -> ElementRef<'a> {
     // Fallback: use body, but we'll filter unwanted elements during markdown conversion
     if let Ok(selector) = Selector::parse("body") {
         if let Some(element) = document.select(&selector).next() {
-            return element;
+            return vec![element];
         }
     }
 
     // Ultimate fallback: whole document
-    document.root_element()
+    vec![document.root_element()]
 }
 
-/// Convert an element's children to markdown with inline formatting
+/// One piece of an inline run: raw text, or an element subtree rooted
+/// at the given structural depth.
+enum InlinePiece<'a> {
+    Text(String),
+    Element(ElementRef<'a>, usize),
+}
+
+/// Convert inline pieces to markdown with inline formatting
 /// (`strong`, `em`, `code`, `a`) while preserving plain text nodes.
 ///
 /// Iterative walk on explicit task and buffer stacks: entering a
 /// formatting wrapper pushes a fresh buffer plus a close task that wraps
 /// the trimmed buffer, exactly mirroring the previous recursive version.
-/// Elements nested deeper than [`MAX_DOM_DEPTH`] below `element` are
-/// appended as flattened filtered text without their formatting wrappers.
-fn element_to_markdown_inline<'a>(element: &ElementRef<'a>) -> String {
+/// Elements deeper than [`MAX_DOM_DEPTH`] are appended as flattened
+/// filtered text without their formatting wrappers.
+fn inline_pieces_to_markdown<'a>(pieces: Vec<InlinePiece<'a>>, base_url: Option<&Url>) -> String {
     enum CloseKind {
         Strong,
         Emphasis,
@@ -304,19 +348,26 @@ fn element_to_markdown_inline<'a>(element: &ElementRef<'a>) -> String {
     }
     enum Task<N> {
         Node(N, usize),
+        Text(String),
         Close(Box<CloseKind>),
     }
 
     let mut buffers: Vec<String> = vec![String::new()];
     let mut stack: Vec<Task<_>> = Vec::new();
-    let mut root_children: Vec<_> = element.children().collect();
-    root_children.reverse();
-    for child in root_children {
-        stack.push(Task::Node(child, 1));
+    for piece in pieces.into_iter().rev() {
+        match piece {
+            InlinePiece::Text(text) => stack.push(Task::Text(text)),
+            InlinePiece::Element(element, depth) => stack.push(Task::Node(*element, depth)),
+        }
     }
 
     while let Some(task) = stack.pop() {
         match task {
+            Task::Text(text) => {
+                if let Some(current) = buffers.last_mut() {
+                    current.push_str(&text);
+                }
+            }
             Task::Close(kind) => {
                 let text = buffers.pop().unwrap_or_default();
                 let trimmed = text.trim();
@@ -391,7 +442,7 @@ fn element_to_markdown_inline<'a>(element: &ElementRef<'a>) -> String {
                         (in_pre, Some(CloseKind::Code))
                     }
                     "a" => {
-                        let href = child_element.attr("href").unwrap_or("").to_string();
+                        let href = resolve_url(base_url, child_element.attr("href").unwrap_or(""));
                         (false, Some(CloseKind::Link(href)))
                     }
                     _ => (false, None),
@@ -414,26 +465,125 @@ fn element_to_markdown_inline<'a>(element: &ElementRef<'a>) -> String {
     buffers.pop().unwrap_or_default()
 }
 
+/// Convert an element's children to inline markdown, starting at depth 1
+/// below the element (the historical `<p>` behaviour).
+fn element_to_markdown_inline(element: &ElementRef<'_>, base_url: Option<&Url>) -> String {
+    let pieces: Vec<InlinePiece<'_>> = element
+        .children()
+        .map(|child| {
+            if let Some(text_node) = child.value().as_text() {
+                InlinePiece::Text(text_node.text.to_string())
+            } else if let Some(child_ref) = ElementRef::wrap(child) {
+                InlinePiece::Element(child_ref, 1)
+            } else {
+                InlinePiece::Text(String::new())
+            }
+        })
+        .collect();
+    inline_pieces_to_markdown(pieces, base_url)
+}
+
+/// Tags treated as inline content when grouping consecutive inline
+/// siblings under a generic container into a single paragraph.
+fn is_inline_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "code"
+            | "span"
+            | "small"
+            | "sub"
+            | "sup"
+            | "mark"
+            | "abbr"
+            | "cite"
+            | "q"
+            | "time"
+            | "data"
+            | "dfn"
+            | "kbd"
+            | "samp"
+            | "var"
+            | "bdi"
+            | "bdo"
+            | "u"
+            | "s"
+            | "tt"
+            | "font"
+            | "big"
+            | "strike"
+            | "nobr"
+            | "wbr"
+            | "ins"
+            | "del"
+    )
+}
+
+/// Resolve an attribute URL against the page URL.
+///
+/// Absolute values (any scheme) and fragment-only values keep their
+/// original form, as do values when the base URL is missing or does
+/// not parse; everything else goes through `Url::join`.
+fn resolve_url(base_url: Option<&Url>, attr: &str) -> String {
+    if attr.is_empty() || attr.starts_with('#') || Url::parse(attr).is_ok() {
+        return attr.to_string();
+    }
+    match base_url {
+        Some(base) => base
+            .join(attr)
+            .map(|resolved| resolved.to_string())
+            .unwrap_or_else(|_| attr.to_string()),
+        None => attr.to_string(),
+    }
+}
+
+/// Emit the pending inline run as a single paragraph, if it has content.
+fn flush_inline_pending(
+    markdown: &mut String,
+    in_code_block: &mut bool,
+    pending: &mut Vec<InlinePiece<'_>>,
+    base_url: Option<&Url>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let text = inline_pieces_to_markdown(std::mem::take(pending), base_url);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if *in_code_block {
+        markdown.push_str("```\n");
+        *in_code_block = false;
+    }
+    markdown.push_str(trimmed);
+    markdown.push_str("\n\n");
+}
+
 /// Convert an element subtree to simplified Markdown.
-fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
+fn element_tree_to_markdown(root: ElementRef<'_>, base_url: Option<&Url>) -> String {
     let mut markdown = String::new();
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
+    let mut pending_inline: Vec<InlinePiece<'_>> = Vec::new();
 
     // Process elements in document order on an explicit stack. Generic
     // containers expand their children onto the stack (in reverse, so
     // popping preserves document order); block elements are handled
     // atomically from their subtree text. Elements deeper than
     // MAX_DOM_DEPTH are flattened to filtered text and not descended
-    // into, so following siblings are still reached.
+    // into, so following siblings are still reached. Consecutive text
+    // nodes and inline elements accumulate into one pending run that
+    // is flushed as a single paragraph before the next block element
+    // (preserving the spacing around inline tags), and once more at
+    // the end of the walk.
     let mut stack: Vec<(_, usize)> = vec![(*root, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(text_node) = node.value().as_text() {
-            let text = text_node.text.trim();
-            if !text.is_empty() {
-                markdown.push_str(text);
-                markdown.push('\n');
-            }
+            pending_inline.push(InlinePiece::Text(text_node.text.to_string()));
             continue;
         }
         let Some(element_value) = node.value().as_element() else {
@@ -446,6 +596,16 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
             continue;
         };
         let element = &element_owned;
+        if is_inline_tag(element.value().name()) {
+            pending_inline.push(InlinePiece::Element(element_owned, depth));
+            continue;
+        }
+        flush_inline_pending(
+            &mut markdown,
+            &mut in_code_block,
+            &mut pending_inline,
+            base_url,
+        );
         if depth > MAX_DOM_DEPTH {
             let text = element_text_filtered(element);
             let text = text.trim();
@@ -516,7 +676,7 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
                     markdown.push_str("```\n");
                     in_code_block = false;
                 }
-                let text = element_to_markdown_inline(element);
+                let text = element_to_markdown_inline(element, base_url);
                 if !text.trim().is_empty() {
                     markdown.push_str(&format!("{}\n\n", text.trim()));
                 }
@@ -529,7 +689,7 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
                     in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
-                let href = element.value().attr("href").unwrap_or("");
+                let href = resolve_url(base_url, element.value().attr("href").unwrap_or(""));
                 if !text.is_empty() && !href.is_empty() {
                     markdown.push_str(&format!("[{}]({})", text, href));
                 } else if !text.is_empty() {
@@ -651,7 +811,7 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
                     in_code_block = false;
                 }
                 let alt = element.value().attr("alt").unwrap_or("");
-                let src = element.value().attr("src").unwrap_or("");
+                let src = resolve_url(base_url, element.value().attr("src").unwrap_or(""));
                 if !src.is_empty() {
                     markdown.push_str(&format!("![{}]({})\n\n", alt, src));
                 }
@@ -669,7 +829,7 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
 
             // Skip unwanted elements entirely
             "script" | "style" | "nav" | "header" | "footer" | "aside" | "noscript" | "iframe"
-            | "svg" | "canvas" | "form" | "input" | "button" | "select" | "option" | "textarea"
+            | "svg" | "canvas" | "input" | "button" | "select" | "option" | "textarea"
             | "label" => {
                 // Skip these entirely
             }
@@ -694,6 +854,13 @@ fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
             }
         }
     }
+
+    flush_inline_pending(
+        &mut markdown,
+        &mut in_code_block,
+        &mut pending_inline,
+        base_url,
+    );
 
     // Clean up: normalize whitespace
     cleanup_markdown(&markdown)
@@ -1065,7 +1232,11 @@ mod tests {
         "#;
 
         let output = extract_main_content(html, "https://example.com").unwrap();
-        assert!(output.markdown.contains("![Test image](/image.png)"));
+        assert!(
+            output
+                .markdown
+                .contains("![Test image](https://example.com/image.png)")
+        );
     }
 
     #[test]
@@ -1480,5 +1651,333 @@ mod tests {
             "deep span text lost: {}",
             output.markdown
         );
+    }
+
+    #[test]
+    fn test_reader_form_is_transparent_container() {
+        let html = r#"
+            <html>
+                <body>
+                    <form action="/search" method="post">
+                        <label for="q">FormLabelText</label>
+                        <input id="q" type="text" value="FormInputText">
+                        <div>FormBodyText inside the form.</div>
+                        <p>FormParagraphText inside the form.</p>
+                        <select><option>FormOptionText</option></select>
+                        <textarea>FormTextareaText</textarea>
+                        <button type="submit">FormButtonText</button>
+                    </form>
+                </body>
+            </html>
+        "#;
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("FormBodyText inside the form."),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .markdown
+                .contains("FormParagraphText inside the form."),
+            "{}",
+            output.markdown
+        );
+        for control_text in [
+            "FormLabelText",
+            "FormInputText",
+            "FormOptionText",
+            "FormTextareaText",
+            "FormButtonText",
+        ] {
+            assert!(
+                !output.markdown.contains(control_text),
+                "markdown leaked control text {control_text:?}: {}",
+                output.markdown
+            );
+            assert!(
+                !output.content.contains(control_text),
+                "content leaked control text {control_text:?}: {}",
+                output.content
+            );
+        }
+        assert!(output.content.contains("FormBodyText inside the form."));
+        assert!(
+            output
+                .content
+                .contains("FormParagraphText inside the form.")
+        );
+    }
+
+    #[test]
+    fn test_reader_multiple_articles_collected_in_order() {
+        let html = r#"
+            <html>
+                <body>
+                    <nav>Navigation junk</nav>
+                    <article><h1>First Heading</h1><p>FirstArticleText</p></article>
+                    <article><h1>Second Heading</h1><p>SecondArticleText</p></article>
+                    <article><h1>Third Heading</h1><p>ThirdArticleText</p></article>
+                    <footer>Footer junk</footer>
+                </body>
+            </html>
+        "#;
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        let first = output.markdown.find("FirstArticleText").unwrap();
+        let second = output.markdown.find("SecondArticleText").unwrap();
+        let third = output.markdown.find("ThirdArticleText").unwrap();
+        assert!(first < second && second < third, "{}", output.markdown);
+        assert!(
+            output
+                .markdown
+                .contains("FirstArticleText\n\n# Second Heading"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .markdown
+                .contains("SecondArticleText\n\n# Third Heading"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .content
+                .contains("FirstArticleText\n\nSecond Heading"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("ThirdArticleText"),
+            "{}",
+            output.content
+        );
+        assert!(!output.markdown.contains("Navigation junk"));
+        assert!(!output.markdown.contains("Footer junk"));
+    }
+
+    #[test]
+    fn test_reader_nested_article_not_duplicated() {
+        let html = r#"
+            <html>
+                <body>
+                    <article>
+                        <h1>Outer Heading</h1>
+                        <p>OuterArticleText</p>
+                        <article><p>InnerArticleText</p></article>
+                        <p>AfterInnerText</p>
+                    </article>
+                </body>
+            </html>
+        "#;
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("OuterArticleText"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("AfterInnerText"),
+            "{}",
+            output.markdown
+        );
+        assert_eq!(
+            output.markdown.matches("InnerArticleText").count(),
+            1,
+            "{}",
+            output.markdown
+        );
+        assert_eq!(
+            output.content.matches("InnerArticleText").count(),
+            1,
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn test_reader_multiple_main_containers_collected() {
+        let html = r#"
+            <html>
+                <body>
+                    <main><p>FirstMainText</p></main>
+                    <main><p>SecondMainText</p></main>
+                </body>
+            </html>
+        "#;
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("FirstMainText\n\nSecondMainText"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.content.contains("FirstMainText\n\nSecondMainText"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn test_reader_single_main_unchanged() {
+        let html =
+            "<html><body><main><h1>Only Title</h1><p>Only paragraph text.</p></main></body></html>";
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert_eq!(output.markdown, "# Only Title\n\nOnly paragraph text.");
+        assert_eq!(output.content, "Only Title Only paragraph text.");
+    }
+
+    #[test]
+    fn test_reader_inline_run_in_div_is_single_paragraph() {
+        let html = "<html><body><div>Hello <b>big</b> world</div></body></html>";
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("Hello **big** world"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            !output.markdown.contains("Hello\n**big**"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            !output.markdown.contains("**big**world"),
+            "{}",
+            output.markdown
+        );
+    }
+
+    #[test]
+    fn test_reader_inline_run_with_link_emphasis_and_code() {
+        let html = r#"<html><body><div>See <a href="https://example.com/x">docs</a> and <em>italic</em> plus <code>fn()</code> now</div></body></html>"#;
+
+        let output = extract_main_content(html, "https://example.com").unwrap();
+        assert!(
+            output
+                .markdown
+                .contains("See [docs](https://example.com/x) and *italic* plus `fn()` now"),
+            "{}",
+            output.markdown
+        );
+    }
+
+    #[test]
+    fn test_reader_deep_inline_run_flattens_without_crash() {
+        let html = format!(
+            "<html><body><div>{}SpanRunDeepText{}</div><p>SiblingAfterSpanRun</p></body></html>",
+            "<span>".repeat(5_000),
+            "</span>".repeat(5_000)
+        );
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("SpanRunDeepText"),
+            "deep span run text lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("SiblingAfterSpanRun"),
+            "sibling after deep span run lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.content.contains("SpanRunDeepText"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn test_reader_resolves_relative_links_and_images() {
+        let html = r##"
+            <html>
+                <body>
+                    <main>
+                        <p><a href="/docs">Docs</a> <a href="c.html">CPage</a> <a href="mailto:x@example.com">Mail</a> <a href="#top">Top</a> <a href="javascript:void(0)">Script</a></p>
+                        <div><a href="block.html">BlockLink</a></div>
+                        <img src="../img.png" alt="pic">
+                    </main>
+                </body>
+            </html>
+        "##;
+
+        let output = extract_main_content(html, "https://example.com/a/b").unwrap();
+        assert!(
+            output.markdown.contains("[Docs](https://example.com/docs)"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .markdown
+                .contains("[CPage](https://example.com/a/c.html)"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("[Mail](mailto:x@example.com)"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("[Top](#top)"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("[Script](javascript:void(0))"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .markdown
+                .contains("[BlockLink](https://example.com/a/block.html)"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output
+                .markdown
+                .contains("![pic](https://example.com/img.png)"),
+            "{}",
+            output.markdown
+        );
+    }
+
+    #[test]
+    fn test_reader_relative_urls_kept_with_unusable_base() {
+        let html = r#"
+            <html>
+                <body>
+                    <main>
+                        <p><a href="/docs">Docs</a></p>
+                        <img src="../img.png" alt="pic">
+                    </main>
+                </body>
+            </html>
+        "#;
+
+        for base in ["", "://not a valid url"] {
+            let output = extract_main_content(html, base).unwrap();
+            assert!(
+                output.markdown.contains("[Docs](/docs)"),
+                "base={base:?}: {}",
+                output.markdown
+            );
+            assert!(
+                output.markdown.contains("![pic](../img.png)"),
+                "base={base:?}: {}",
+                output.markdown
+            );
+        }
     }
 }
