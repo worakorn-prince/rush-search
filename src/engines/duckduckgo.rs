@@ -5,12 +5,15 @@
 
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, normalize_url};
+use crate::engines::base::{Engine, unwrap_redirect_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
 use scraper::{Html, Selector};
 use std::sync::Arc;
+
+/// Base of the HTML endpoint, used to resolve relative result hrefs.
+const DUCKDUCKGO_BASE_URL: &str = "https://html.duckduckgo.com/html/";
 
 /// DuckDuckGo search engine using the HTML endpoint.
 #[derive(Debug, Clone)]
@@ -49,16 +52,14 @@ impl Engine for DuckDuckGoEngine {
     fn build_url(
         &self,
         query: &str,
-        max_results: usize,
+        _max_results: usize,
         _filters: Option<&SearchFilters>,
     ) -> String {
         let encoded_query = urlencoding::encode(query);
-        let url = format!(
-            "https://html.duckduckgo.com/html/?q={}&kl=us-en&df=&s={}",
-            encoded_query,
-            (max_results as isize - 1).max(0) * 50
-        );
-        url
+        format!(
+            "https://html.duckduckgo.com/html/?q={}&kl=us-en&df=",
+            encoded_query
+        )
     }
 
     fn parse(&self, html: &str) -> Vec<SearchResult> {
@@ -95,8 +96,9 @@ impl Engine for DuckDuckGoEngine {
                 .map(|e| e.text().collect::<String>().trim().to_string())
                 .unwrap_or_default();
 
-            // Normalize the link URL
-            let normalized_url = normalize_url(&link);
+            // Resolve relative hrefs and unwrap /l/?uddg= redirects,
+            // then normalize for dedup.
+            let normalized_url = unwrap_redirect_url(&link, DUCKDUCKGO_BASE_URL);
 
             results.push(SearchResult {
                 title,
@@ -221,5 +223,90 @@ mod tests {
         let url = engine.build_url("rust programming", 10, None);
         assert!(url.contains("rust+programming") || url.contains("rust%20programming"));
         assert!(url.contains("html.duckduckgo.com/html/"));
+    }
+
+    #[test]
+    fn test_build_url_never_sends_s_param() {
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        for max_results in [1usize, 10, 50] {
+            let url = engine.build_url("rust & c++ lang?", max_results, None);
+            let parsed = url::Url::parse(&url).expect("build_url must produce a valid URL");
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert!(
+                pairs.iter().all(|(key, _)| key != "s"),
+                "built URL must not carry an offset parameter: {url}"
+            );
+            let q = pairs
+                .iter()
+                .find(|(key, _)| key == "q")
+                .map(|(_, value)| value.as_str());
+            assert_eq!(q, Some("rust & c++ lang?"));
+            assert_eq!(
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == "kl")
+                    .map(|(_, value)| value.as_str()),
+                Some("us-en")
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_unwraps_redirect_hrefs() {
+        let html = r#"
+            <div class="result">
+              <h2 class="result__title"><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1&amp;rut=abc123">Protocol Relative</a></h2>
+              <a class="result__snippet" href="https://example.com/">Snippet one</a>
+            </div>
+            <div class="result">
+              <h2 class="result__title"><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fb&amp;rut=def456">Full Redirect</a></h2>
+              <a class="result__snippet" href="https://example.org/">Snippet two</a>
+            </div>
+            <div class="result">
+              <h2 class="result__title"><a href="https://example.net/direct?utm_source=test">Direct Link</a></h2>
+              <a class="result__snippet" href="https://example.net/">Snippet three</a>
+            </div>
+            <div class="result">
+              <h2 class="result__title"><a href="/l/?uddg=https%3A%2F%2Fexample.net%2Frel">Relative Redirect</a></h2>
+              <a class="result__snippet" href="https://example.net/">Snippet four</a>
+            </div>
+        "#;
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        let results = engine.parse(html);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].url, "https://example.com/a?x=1");
+        assert_eq!(results[1].url, "https://example.org/b");
+        assert_eq!(results[2].url, "https://example.net/direct");
+        assert_eq!(results[3].url, "https://example.net/rel");
+    }
+
+    #[test]
+    fn test_parse_bad_uddg_falls_back_safely() {
+        let html = r#"
+            <div class="result">
+              <h2 class="result__title"><a href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)&amp;rut=x">Bad Target</a></h2>
+              <a class="result__snippet" href="https://example.com/">Snippet</a>
+            </div>
+            <div class="result">
+              <h2 class="result__title"><a href="/about">Relative Direct</a></h2>
+              <a class="result__snippet" href="https://example.com/">Snippet</a>
+            </div>
+        "#;
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        let results = engine.parse(html);
+        assert_eq!(results.len(), 2);
+        assert!(
+            results[0].url.starts_with("https://duckduckgo.com/l/"),
+            "unsafe uddg target must fall back to the absolute wrapper, got {}",
+            results[0].url
+        );
+        assert!(!results[0].url.starts_with("//"));
+        assert_eq!(results[1].url, "https://html.duckduckgo.com/about");
     }
 }

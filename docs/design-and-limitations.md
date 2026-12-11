@@ -107,6 +107,15 @@ In pipeline terms:
   `Ok` from successful engines is a real answer and is cached. Cache
   read/write errors degrade to a miss / skipped store instead of failing
   the search. Entries use the same `cache_ttl_seconds` TTL as pages.
+- **Engine redirect unwrapping** (`unwrap_redirect_url` in
+  `src/engines/base.rs`): the DuckDuckGo and Bing HTML engines resolve
+  relative/protocol-relative hrefs against the engine base and unwrap
+  their redirect wrappers (DuckDuckGo `/l/?uddg=…`, Bing `/ck/a?u=…`,
+  including the `a1`-prefixed base64url form) to the real destination
+  before URL normalisation and cross-engine dedup. At most two layers
+  are peeled, and a peeled target is accepted only when it parses as
+  `http`/`https`; otherwise the absolute, normalised wrapper URL is
+  kept. Other engines pass direct hrefs through unchanged.
 
 ## Fetch pipeline
 

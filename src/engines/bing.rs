@@ -5,13 +5,16 @@
 
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, normalize_url};
+use crate::engines::base::{Engine, unwrap_redirect_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
 use scraper::{Html, Selector};
 use std::sync::Arc;
 use urlencoding;
+
+/// Base of the search endpoint, used to resolve relative result hrefs.
+const BING_BASE_URL: &str = "https://www.bing.com/search";
 
 /// Bing search engine using the HTML endpoint.
 #[derive(Debug, Clone)]
@@ -95,7 +98,9 @@ impl Engine for BingEngine {
                 .map(|e| e.text().collect::<String>().trim().to_string())
                 .unwrap_or_default();
 
-            let normalized_url = normalize_url(&link);
+            // Resolve relative hrefs and unwrap /ck/a redirects,
+            // then normalize for dedup.
+            let normalized_url = unwrap_redirect_url(&link, BING_BASE_URL);
 
             results.push(SearchResult {
                 title,
@@ -220,5 +225,39 @@ mod tests {
         assert!(url.contains("rust+programming") || url.contains("rust%20programming"));
         assert!(url.contains("www.bing.com/search"));
         assert!(url.contains("cc=th"));
+    }
+
+    #[test]
+    fn test_parse_unwraps_ck_a_redirect() {
+        let html = r#"
+            <div class="b_algo">
+              <h2><a href="https://www.bing.com/ck/a?!&amp;p=abc&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9iaW5nP3g9MQ&amp;ntb=1">Ck A Result</a></h2>
+              <div class="b_caption"><p>Snippet one</p></div>
+            </div>
+            <div class="b_algo">
+              <h2><a href="https://www.bing.com/ck/a?u=https%3A%2F%2Fexample.org%2Fdirect%3Fy%3D2">Direct U Result</a></h2>
+              <div class="b_caption"><p>Snippet two</p></div>
+            </div>
+            <div class="b_algo">
+              <h2><a href="https://www.rust-lang.org/">Ordinary Result</a></h2>
+              <div class="b_caption"><p>Snippet three</p></div>
+            </div>
+            <div class="b_algo">
+              <h2><a href="https://www.bing.com/ck/a?u=a1!!!broken!!!">Broken Result</a></h2>
+              <div class="b_caption"><p>Snippet four</p></div>
+            </div>
+        "#;
+        let fetcher = test_fetcher();
+        let engine = BingEngine::new(fetcher);
+        let results = engine.parse(html);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].url, "https://example.com/bing?x=1");
+        assert_eq!(results[1].url, "https://example.org/direct?y=2");
+        assert_eq!(results[2].url, "https://www.rust-lang.org/");
+        assert!(
+            results[3].url.starts_with("https://www.bing.com/ck/a"),
+            "undecodable u must fall back to the normalized wrapper, got {}",
+            results[3].url
+        );
     }
 }
