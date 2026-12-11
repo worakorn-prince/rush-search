@@ -76,6 +76,9 @@ pub struct SafetyConfig {
     pub max_download_bytes: u64,
     pub doc_sandbox_dir: Option<PathBuf>,
     pub max_doc_bytes: u64,
+    /// Timeout (seconds) per external OCR command (`pdftoppm`/`tesseract`)
+    /// invocation (env `RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`).
+    pub doc_ocr_timeout_seconds: u64,
 }
 
 /// Agent settings (optional LLM summarization backend).
@@ -197,6 +200,7 @@ impl Default for AppConfig {
                 max_download_bytes: 52_428_800,
                 doc_sandbox_dir: None,
                 max_doc_bytes: 20_971_520,
+                doc_ocr_timeout_seconds: 30,
             },
             agent: AgentConfig {
                 agent_backend: "off".to_string(),
@@ -380,6 +384,17 @@ impl AppConfig {
                 ));
             }
             config.safety.max_doc_bytes = parsed;
+        }
+        if let Some(v) = get("RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS") {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS: {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::ConfigError(
+                    "RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS must be at least 1".to_string(),
+                ));
+            }
+            config.safety.doc_ocr_timeout_seconds = parsed;
         }
 
         // --- Agent ---
@@ -663,6 +678,38 @@ mod tests {
                 assert!(msg.contains("at least 1"));
             }
             other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_doc_ocr_timeout_default_is_30() {
+        let config =
+            AppConfig::from_env_vars(env_map(&[]).into_iter()).expect("defaults should load");
+        assert_eq!(config.safety.doc_ocr_timeout_seconds, 30);
+    }
+
+    #[test]
+    fn test_doc_ocr_timeout_env_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS", "7")]).into_iter(),
+        )
+        .expect("ocr timeout override should load");
+        assert_eq!(config.safety.doc_ocr_timeout_seconds, 7);
+    }
+
+    #[test]
+    fn test_doc_ocr_timeout_invalid_and_zero_return_app_error() {
+        for value in ["soon", "0"] {
+            let result = AppConfig::from_env_vars(
+                env_map(&[("RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS", value)]).into_iter(),
+            );
+            assert!(result.is_err(), "value {value:?} should be rejected");
+            match result.err().unwrap() {
+                AppError::ConfigError(msg) => {
+                    assert!(msg.contains("RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS"));
+                }
+                other => panic!("expected ConfigError, got {other:?}"),
+            }
         }
     }
 

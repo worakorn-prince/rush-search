@@ -243,7 +243,13 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   from PDF/DOCX files; scanned PDFs without a text layer are OCR'd only when
   the external `pdftoppm` and `tesseract` tools are installed, and then
   only the first 3 pages (`OCR_MAX_PAGES` in `src/documents.rs`). Without
-  them, such PDFs return the usual "no extractable text" error.
+  them, such PDFs return the usual "no extractable text" error. The
+  synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking` (never
+  on async runtime threads), and the OCR subprocesses run via
+  `tokio::process::Command` with `kill_on_drop(true)` under a per-command
+  timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default 30s): on timeout
+  the child is killed and reaped before the usual error is returned, so a
+  hung OCR tool cannot hang `read_doc`.
 - **Thai cache search is word-segmented**: contiguous Thai text is segmented
   into words at index time (in-module dictionary ported from `thai-fts`) and
   queries are matched as ordered phrases; if a strict search finds nothing, a
