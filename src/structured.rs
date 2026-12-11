@@ -10,6 +10,15 @@ use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Maximum element nesting below a microdata item whose `itemprop`
+/// descendants are attributed to that item.
+///
+/// Properties deeper than this are not attributed (their nearest
+/// `itemscope` ancestor, if any, still owns them when it is visited as
+/// its own item), so arbitrarily deep nesting cannot grow the call
+/// stack during collection; following siblings are still visited.
+const MAX_DOM_DEPTH: usize = 256;
+
 /// A single microdata item: its `itemtype` tokens and `itemprop` values.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MicrodataItem {
@@ -169,17 +178,29 @@ pub fn extract_structured(url: &str, html: &str) -> StructuredData {
     }
 }
 
-/// Recursively collect `itemprop` values from descendants of a microdata item.
+/// Collect `itemprop` values from descendants of a microdata item.
 ///
-/// Subtrees rooted at a nested `itemscope` are not descended into, so their
-/// properties stay attributed to the nested item. A nested scope that itself
-/// carries `itemprop` is recorded as a property of the outer item, using the
-/// same value priority as any other property.
-fn collect_properties(parent: &ElementRef<'_>, properties: &mut BTreeMap<String, Vec<String>>) {
-    for child in parent.children() {
-        let Some(element) = ElementRef::wrap(child) else {
+/// Iterative preorder walk on an explicit stack (children pushed in
+/// reverse, so popping preserves document order). Subtrees rooted at a
+/// nested `itemscope` are not descended into, so their properties stay
+/// attributed to the nested item. A nested scope that itself carries
+/// `itemprop` is recorded as a property of the outer item, using the
+/// same value priority as any other property. Descendants nested
+/// deeper than [`MAX_DOM_DEPTH`] below the item are skipped entirely.
+fn collect_properties<'a>(parent: &ElementRef<'a>, properties: &mut BTreeMap<String, Vec<String>>) {
+    let mut stack: Vec<(ElementRef<'a>, usize)> = Vec::new();
+    let mut root_children: Vec<_> = parent.children().collect();
+    root_children.reverse();
+    for child in root_children {
+        if let Some(element) = ElementRef::wrap(child) {
+            stack.push((element, 1));
+        }
+    }
+
+    while let Some((element, depth)) = stack.pop() {
+        if depth > MAX_DOM_DEPTH {
             continue;
-        };
+        }
         let is_nested_scope = element.value().attr("itemscope").is_some();
         let itemprop = element
             .value()
@@ -199,7 +220,13 @@ fn collect_properties(parent: &ElementRef<'_>, properties: &mut BTreeMap<String,
         }
 
         if !is_nested_scope {
-            collect_properties(&element, properties);
+            let mut children: Vec<_> = element.children().collect();
+            children.reverse();
+            for child in children {
+                if let Some(child_element) = ElementRef::wrap(child) {
+                    stack.push((child_element, depth + 1));
+                }
+            }
         }
     }
 }
@@ -516,5 +543,112 @@ mod tests {
         assert!(out.contains("## JSON-LD"), "out: {out}");
         assert!(out.contains("## Microdata"), "out: {out}");
         assert!(out.contains("Microdata Headline"), "out: {out}");
+    }
+
+    fn extract_deep_chain_structured(neutral: &str, depth: usize) -> StructuredData {
+        let html = format!(
+            "<html><head><title>Deep</title></head><body><div itemscope itemtype=\"https://schema.org/Article\">{0}<span itemprop=\"headline\">DeepHeadline</span>{1}<span itemprop=\"after\">AfterSibling</span></div></body></html>",
+            format!("<{neutral}>").repeat(depth),
+            format!("</{neutral}>").repeat(depth)
+        );
+        extract_structured("https://example.com/deep", &html)
+    }
+
+    fn assert_deep_chain_structured(data: &StructuredData) {
+        assert_eq!(data.title.as_deref(), Some("Deep"));
+        assert_eq!(data.microdata.len(), 1);
+        let item = &data.microdata[0];
+        // The headline sits far past MAX_DOM_DEPTH below the item and
+        // is not attributed; the shallow sibling after the deep chain
+        // is still collected.
+        assert!(
+            !item.properties.contains_key("headline"),
+            "deep headline past the cap must not be attributed: {:?}",
+            item.properties
+        );
+        assert_eq!(
+            item.properties.get("after"),
+            Some(&vec!["AfterSibling".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_extract_structured_deep_div_chain() {
+        assert_deep_chain_structured(&extract_deep_chain_structured("div", 4_000));
+    }
+
+    #[test]
+    fn test_extract_structured_deep_span_chain_100k() {
+        assert_deep_chain_structured(&extract_deep_chain_structured("span", 100_000));
+    }
+
+    #[test]
+    #[ignore = "html5ever checks the p-in-button-scope for every <div> start tag by scanning the open-element stack, so parsing is O(depth^2): measured 31s for 16k divs in debug (~20min extrapolated at 100k). Run explicitly with --ignored, preferably --release."]
+    fn test_extract_structured_deep_div_chain_100k() {
+        assert_deep_chain_structured(&extract_deep_chain_structured("div", 100_000));
+    }
+
+    #[test]
+    fn test_collect_properties_depth_boundary_255_256_257() {
+        // The headline span sits at depth n+1 below the itemscope div:
+        // depth 256 (n=255) is attributed, depth 257+ (n=256, n=257)
+        // is past the cap. The sibling after the chain is attributed
+        // in every case.
+        for (n, attributed) in [(255, true), (256, false), (257, false)] {
+            let html = format!(
+                "<html><body><div itemscope itemtype=\"https://schema.org/Article\">{}<span itemprop=\"headline\">DeepHeadline</span>{}<span itemprop=\"after\">AfterSibling</span></div></body></html>",
+                "<div>".repeat(n),
+                "</div>".repeat(n)
+            );
+
+            let data = extract_structured("https://example.com/boundary", &html);
+            assert_eq!(data.microdata.len(), 1, "n={n}");
+            let item = &data.microdata[0];
+            assert_eq!(
+                item.properties.get("after"),
+                Some(&vec!["AfterSibling".to_string()]),
+                "n={n} sibling must always be attributed"
+            );
+            if attributed {
+                assert_eq!(
+                    item.properties.get("headline"),
+                    Some(&vec!["DeepHeadline".to_string()]),
+                    "n={n} headline at the cap must be attributed"
+                );
+            } else {
+                assert!(
+                    !item.properties.contains_key("headline"),
+                    "n={n} headline past the cap must not be attributed: {:?}",
+                    item.properties
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_structured_mixed_deep_tags() {
+        let cycle = ["div", "span", "section", "article"];
+        let mut html =
+            String::from("<html><body><div itemscope itemtype=\"https://schema.org/Article\">");
+        let mut tags: Vec<&str> = Vec::new();
+        for i in 0..4_000 {
+            let tag = cycle[i % cycle.len()];
+            tags.push(tag);
+            html.push_str(&format!("<{tag}>"));
+        }
+        html.push_str("<span itemprop=\"headline\">MixedDeepHeadline</span>");
+        for tag in tags.iter().rev() {
+            html.push_str(&format!("</{tag}>"));
+        }
+        html.push_str("<span itemprop=\"after\">MixedAfter</span></div></body></html>");
+
+        let data = extract_structured("https://example.com/mixed-deep", &html);
+        assert_eq!(data.microdata.len(), 1);
+        let item = &data.microdata[0];
+        assert_eq!(
+            item.properties.get("after"),
+            Some(&vec!["MixedAfter".to_string()])
+        );
+        assert!(!item.properties.contains_key("headline"));
     }
 }

@@ -7,6 +7,14 @@
 use crate::error::AppError;
 use scraper::{ElementRef, Html, Selector};
 
+/// Maximum element nesting interpreted structurally during extraction.
+///
+/// Nesting deeper than this is flattened to its descendant text (noise
+/// subtrees excluded) instead of being descended into, so a page nested
+/// arbitrarily deep cannot grow the call stack or the structural walk,
+/// and following siblings are still processed.
+const MAX_DOM_DEPTH: usize = 256;
+
 /// Output from reader-mode extraction.
 #[derive(Debug, Clone)]
 pub struct ReaderOutput {
@@ -27,25 +35,23 @@ pub struct ReaderOutput {
 /// 4. Fall back to `<body>` if no specific container found.
 /// 5. Convert remaining HTML to Markdown.
 pub fn extract_main_content(html: &str, _url: &str) -> Result<ReaderOutput, AppError> {
+    // Parse once and work on the resulting tree directly: noise
+    // subtrees are skipped during traversal, so there is no need to
+    // serialize and re-parse the document (which also multiplied the
+    // parser cost of pathologically nested pages).
     let document = Html::parse_document(html);
 
     // Extract title from <title> tag first
     let title = extract_title(&document);
 
-    // Remove unwanted elements globally
-    let cleaned_html = remove_unwanted_elements(&document);
-
-    // Re-parse cleaned HTML for content extraction
-    let cleaned_doc = Html::parse_document(&cleaned_html);
-
     // Find main content container
-    let content_html = find_main_content(&cleaned_doc);
+    let container = find_main_content(&document);
 
     // Convert to markdown
-    let markdown = html_to_markdown(&content_html);
+    let markdown = element_tree_to_markdown(container);
 
     // Also extract plain text content (for search snippets etc.)
-    let content = extract_text_content(&content_html);
+    let content = normalized_filtered_text(&container);
 
     Ok(ReaderOutput {
         title,
@@ -150,27 +156,79 @@ fn is_noise_element_value(element: &scraper::node::Element) -> bool {
     false
 }
 
-/// [`is_noise_element_value`] for a wrapped node.
-fn is_noise_element(element: &ElementRef) -> bool {
-    is_noise_element_value(element.value())
-}
-
-/// Recursively collect text nodes, skipping noise subtrees.
-fn collect_filtered_text(element: &ElementRef, out: &mut String) {
-    for child in element.children() {
-        if let Some(text_node) = child.value().as_text() {
+/// Append every descendant text node of `element` (noise subtrees excluded)
+/// in document order, without separators between elements.
+///
+/// Iterative preorder walk on an explicit stack, so arbitrarily deep
+/// subtrees are flattened without growing the call stack.
+fn append_flattened_text(element: &ElementRef<'_>, out: &mut String) {
+    let mut stack: Vec<_> = element.children().collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if let Some(text_node) = node.value().as_text() {
             out.push_str(&text_node.text);
             continue;
         }
-        let Some(element_value) = child.value().as_element() else {
+        let Some(element_value) = node.value().as_element() else {
             continue;
         };
         if is_noise_element_value(element_value) {
             continue;
         }
-        if let Some(child_ref) = ElementRef::wrap(child) {
-            collect_filtered_text(&child_ref, out);
-            out.push('\n');
+        let mut children: Vec<_> = node.children().collect();
+        children.reverse();
+        stack.extend(children);
+    }
+}
+
+/// Collect text nodes, skipping noise subtrees, on an explicit stack.
+///
+/// Document order and the trailing newline after each element subtree
+/// match the previous recursive walk. Elements nested deeper than
+/// [`MAX_DOM_DEPTH`] below `element` are flattened with
+/// [`append_flattened_text`] instead of being descended into.
+fn collect_filtered_text<'a>(element: &ElementRef<'a>, out: &mut String) {
+    enum Task<N> {
+        Node(N, usize),
+        Newline,
+    }
+
+    let mut stack: Vec<Task<_>> = Vec::new();
+    let mut root_children: Vec<_> = element.children().collect();
+    root_children.reverse();
+    for child in root_children {
+        stack.push(Task::Node(child, 1));
+    }
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Newline => out.push('\n'),
+            Task::Node(node, depth) => {
+                if let Some(text_node) = node.value().as_text() {
+                    out.push_str(&text_node.text);
+                    continue;
+                }
+                let Some(element_value) = node.value().as_element() else {
+                    continue;
+                };
+                if is_noise_element_value(element_value) {
+                    continue;
+                }
+                let Some(child_ref) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                if depth > MAX_DOM_DEPTH {
+                    append_flattened_text(&child_ref, out);
+                    out.push('\n');
+                    continue;
+                }
+                stack.push(Task::Newline);
+                let mut children: Vec<_> = child_ref.children().collect();
+                children.reverse();
+                for child in children {
+                    stack.push(Task::Node(child, depth + 1));
+                }
+            }
         }
     }
 }
@@ -182,16 +240,11 @@ fn element_text_filtered(element: &ElementRef) -> String {
     out
 }
 
-/// Remove unwanted elements from the document and return cleaned HTML.
-fn remove_unwanted_elements(document: &Html) -> String {
-    // `scraper` does not support DOM mutation, so noise removal happens during
-    // traversal (`is_noise_element`). This keeps the whole document here; the
-    // content finder below narrows it to the main container.
-    document.html()
-}
-
 /// Find the main content container using heuristic selectors.
-fn find_main_content(document: &Html) -> String {
+///
+/// Noise removal happens during traversal (`is_noise_element_value`),
+/// so the selected element is used as-is.
+fn find_main_content<'a>(document: &'a Html) -> ElementRef<'a> {
     // Priority list of selectors for main content areas
     let content_selectors = [
         "main",
@@ -218,8 +271,7 @@ fn find_main_content(document: &Html) -> String {
     for selector_str in &content_selectors {
         if let Ok(selector) = Selector::parse(selector_str) {
             if let Some(element) = document.select(&selector).next() {
-                // Found a main content container; return its inner HTML
-                return element.html();
+                return element;
             }
         }
     }
@@ -227,103 +279,190 @@ fn find_main_content(document: &Html) -> String {
     // Fallback: use body, but we'll filter unwanted elements during markdown conversion
     if let Ok(selector) = Selector::parse("body") {
         if let Some(element) = document.select(&selector).next() {
-            return element.html();
+            return element;
         }
     }
 
     // Ultimate fallback: whole document
-    document.html()
+    document.root_element()
 }
 
 /// Convert an element's children to markdown with inline formatting
 /// (`strong`, `em`, `code`, `a`) while preserving plain text nodes.
-fn element_to_markdown_inline(element: &ElementRef) -> String {
-    let mut markdown = String::new();
-    for child in element.children() {
-        if let Some(text_node) = child.value().as_text() {
-            markdown.push_str(&text_node.text);
-            continue;
-        }
-        let Some(child_element) = child.value().as_element() else {
-            continue;
-        };
-        if is_noise_element_value(child_element) {
-            continue;
-        }
-        let Some(child_ref) = ElementRef::wrap(child) else {
-            continue;
-        };
-        let tag = child_element.name();
-        match tag {
-            "strong" | "b" => {
-                let text = element_to_markdown_inline(&child_ref);
-                if !text.trim().is_empty() {
-                    markdown.push_str(&format!("**{}**", text.trim()));
-                }
-            }
-            "em" | "i" => {
-                let text = element_to_markdown_inline(&child_ref);
-                if !text.trim().is_empty() {
-                    markdown.push_str(&format!("*{}*", text.trim()));
-                }
-            }
-            "code" => {
-                // Inline code only; code inside <pre> is handled by the code-block branch.
-                let in_pre = child_ref
-                    .parent()
-                    .and_then(|parent| parent.value().as_element())
-                    .map(|parent| parent.name() == "pre")
-                    .unwrap_or(false);
-                if !in_pre {
-                    let text = element_to_markdown_inline(&child_ref);
-                    if !text.trim().is_empty() {
-                        markdown.push_str(&format!("`{}`", text.trim()));
+///
+/// Iterative walk on explicit task and buffer stacks: entering a
+/// formatting wrapper pushes a fresh buffer plus a close task that wraps
+/// the trimmed buffer, exactly mirroring the previous recursive version.
+/// Elements nested deeper than [`MAX_DOM_DEPTH`] below `element` are
+/// appended as flattened filtered text without their formatting wrappers.
+fn element_to_markdown_inline<'a>(element: &ElementRef<'a>) -> String {
+    enum CloseKind {
+        Strong,
+        Emphasis,
+        Code,
+        Link(String),
+    }
+    enum Task<N> {
+        Node(N, usize),
+        Close(Box<CloseKind>),
+    }
+
+    let mut buffers: Vec<String> = vec![String::new()];
+    let mut stack: Vec<Task<_>> = Vec::new();
+    let mut root_children: Vec<_> = element.children().collect();
+    root_children.reverse();
+    for child in root_children {
+        stack.push(Task::Node(child, 1));
+    }
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Close(kind) => {
+                let text = buffers.pop().unwrap_or_default();
+                let trimmed = text.trim();
+                let wrapped = match *kind {
+                    CloseKind::Strong => {
+                        if trimmed.is_empty() {
+                            String::new()
+                        } else {
+                            format!("**{trimmed}**")
+                        }
                     }
+                    CloseKind::Emphasis => {
+                        if trimmed.is_empty() {
+                            String::new()
+                        } else {
+                            format!("*{trimmed}*")
+                        }
+                    }
+                    CloseKind::Code => {
+                        if trimmed.is_empty() {
+                            String::new()
+                        } else {
+                            format!("`{trimmed}`")
+                        }
+                    }
+                    CloseKind::Link(href) => {
+                        if trimmed.is_empty() || href.is_empty() {
+                            trimmed.to_string()
+                        } else {
+                            format!("[{trimmed}]({href})")
+                        }
+                    }
+                };
+                if let Some(parent) = buffers.last_mut() {
+                    parent.push_str(&wrapped);
                 }
             }
-            "a" => {
-                let text = element_to_markdown_inline(&child_ref);
-                let href = child_element.attr("href").unwrap_or("");
-                if !text.trim().is_empty() && !href.is_empty() {
-                    markdown.push_str(&format!("[{}]({})", text.trim(), href));
-                } else {
-                    markdown.push_str(text.trim());
+            Task::Node(node, depth) => {
+                if let Some(text_node) = node.value().as_text() {
+                    if let Some(current) = buffers.last_mut() {
+                        current.push_str(&text_node.text);
+                    }
+                    continue;
                 }
-            }
-            _ => {
-                // Unknown inline wrapper: keep its text content.
-                markdown.push_str(&element_to_markdown_inline(&child_ref));
+                let Some(child_element) = node.value().as_element() else {
+                    continue;
+                };
+                if is_noise_element_value(child_element) {
+                    continue;
+                }
+                let Some(child_ref) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                if depth > MAX_DOM_DEPTH {
+                    let text = element_text_filtered(&child_ref);
+                    if let Some(current) = buffers.last_mut() {
+                        current.push_str(&text);
+                    }
+                    continue;
+                }
+                let tag = child_element.name();
+                let (skip, kind): (bool, Option<CloseKind>) = match tag {
+                    "strong" | "b" => (false, Some(CloseKind::Strong)),
+                    "em" | "i" => (false, Some(CloseKind::Emphasis)),
+                    "code" => {
+                        // Inline code only; code inside <pre> is handled by the code-block branch.
+                        let in_pre = child_ref
+                            .parent()
+                            .and_then(|parent| parent.value().as_element())
+                            .map(|parent| parent.name() == "pre")
+                            .unwrap_or(false);
+                        (in_pre, Some(CloseKind::Code))
+                    }
+                    "a" => {
+                        let href = child_element.attr("href").unwrap_or("").to_string();
+                        (false, Some(CloseKind::Link(href)))
+                    }
+                    _ => (false, None),
+                };
+                if skip {
+                    continue;
+                }
+                if let Some(kind) = kind {
+                    stack.push(Task::Close(Box::new(kind)));
+                    buffers.push(String::new());
+                }
+                let mut children: Vec<_> = child_ref.children().collect();
+                children.reverse();
+                for child in children {
+                    stack.push(Task::Node(child, depth + 1));
+                }
             }
         }
     }
-    markdown
+    buffers.pop().unwrap_or_default()
 }
 
-/// Convert HTML to simplified Markdown.
-fn html_to_markdown(html: &str) -> String {
-    let document = Html::parse_document(html);
+/// Convert an element subtree to simplified Markdown.
+fn element_tree_to_markdown(root: ElementRef<'_>) -> String {
     let mut markdown = String::new();
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
 
-    // Process elements in document order using a recursive function
-    fn process_element(
-        element: &scraper::ElementRef,
-        markdown: &mut String,
-        in_code_block: &mut bool,
-        code_block_lang: &mut String,
-    ) {
-        if is_noise_element(element) {
-            return;
+    // Process elements in document order on an explicit stack. Generic
+    // containers expand their children onto the stack (in reverse, so
+    // popping preserves document order); block elements are handled
+    // atomically from their subtree text. Elements deeper than
+    // MAX_DOM_DEPTH are flattened to filtered text and not descended
+    // into, so following siblings are still reached.
+    let mut stack: Vec<(_, usize)> = vec![(*root, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if let Some(text_node) = node.value().as_text() {
+            let text = text_node.text.trim();
+            if !text.is_empty() {
+                markdown.push_str(text);
+                markdown.push('\n');
+            }
+            continue;
+        }
+        let Some(element_value) = node.value().as_element() else {
+            continue;
+        };
+        if is_noise_element_value(element_value) {
+            continue;
+        }
+        let Some(element_owned) = ElementRef::wrap(node) else {
+            continue;
+        };
+        let element = &element_owned;
+        if depth > MAX_DOM_DEPTH {
+            let text = element_text_filtered(element);
+            let text = text.trim();
+            if !text.is_empty() {
+                markdown.push_str(text);
+                markdown.push('\n');
+            }
+            continue;
         }
         let tag_name = element.value().name();
 
         match tag_name {
             // Headings
             "h1" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -331,9 +470,9 @@ fn html_to_markdown(html: &str) -> String {
                 }
             }
             "h2" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -341,9 +480,9 @@ fn html_to_markdown(html: &str) -> String {
                 }
             }
             "h3" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -351,9 +490,9 @@ fn html_to_markdown(html: &str) -> String {
                 }
             }
             "h4" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -361,9 +500,9 @@ fn html_to_markdown(html: &str) -> String {
                 }
             }
             "h5" | "h6" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -373,9 +512,9 @@ fn html_to_markdown(html: &str) -> String {
 
             // Paragraphs - process inline children (strong, em, code, a)
             "p" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_to_markdown_inline(element);
                 if !text.trim().is_empty() {
@@ -385,9 +524,9 @@ fn html_to_markdown(html: &str) -> String {
 
             // Links
             "a" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 let href = element.value().attr("href").unwrap_or("");
@@ -423,22 +562,19 @@ fn html_to_markdown(html: &str) -> String {
                     .map(|e| e.name() == "pre")
                     .unwrap_or(false);
 
-                if is_in_pre {
-                    // Handled by <pre> case
-                    return;
-                }
-                let text = element_text_filtered(element);
-                if !text.trim().is_empty() {
-                    markdown.push_str(&format!("`{}`", text.trim()));
+                if !is_in_pre {
+                    let text = element_text_filtered(element);
+                    if !text.trim().is_empty() {
+                        markdown.push_str(&format!("`{}`", text.trim()));
+                    }
                 }
             }
 
             // Pre-formatted / code blocks
             "pre" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
                 }
-                *in_code_block = true;
                 code_block_lang.clear();
 
                 // Check for language class on <code> child
@@ -446,7 +582,7 @@ fn html_to_markdown(html: &str) -> String {
                     if let Some(code_el) = element.select(&code_selector).next() {
                         if let Some(class) = code_el.value().attr("class") {
                             if let Some(lang) = class.strip_prefix("language-") {
-                                *code_block_lang = lang.to_string();
+                                code_block_lang = lang.to_string();
                             }
                         }
                     }
@@ -456,34 +592,34 @@ fn html_to_markdown(html: &str) -> String {
                 if !text.trim().is_empty() {
                     markdown.push_str(&format!("```{}\n{}\n```\n\n", code_block_lang, text.trim()));
                 }
-                *in_code_block = false;
+                in_code_block = false;
             }
 
             // Unordered lists
             "ul" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
-                process_list(element, markdown, false, 0);
+                process_list(element, &mut markdown, false, 0);
                 markdown.push('\n');
             }
 
             // Ordered lists
             "ol" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
-                process_list(element, markdown, true, 0);
+                process_list(element, &mut markdown, true, 0);
                 markdown.push('\n');
             }
 
             // Blockquotes
             "blockquote" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let text = element_text_filtered(element).trim().to_string();
                 if !text.is_empty() {
@@ -496,9 +632,9 @@ fn html_to_markdown(html: &str) -> String {
 
             // Horizontal rule
             "hr" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 markdown.push_str("---\n\n");
             }
@@ -510,9 +646,9 @@ fn html_to_markdown(html: &str) -> String {
 
             // Images - convert to markdown image syntax
             "img" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
                 let alt = element.value().attr("alt").unwrap_or("");
                 let src = element.value().attr("src").unwrap_or("");
@@ -523,11 +659,11 @@ fn html_to_markdown(html: &str) -> String {
 
             // Tables - simplified conversion
             "table" => {
-                if *in_code_block {
+                if in_code_block {
                     markdown.push_str("```\n");
-                    *in_code_block = false;
+                    in_code_block = false;
                 }
-                process_table(element, markdown);
+                process_table(element, &mut markdown);
                 markdown.push('\n');
             }
 
@@ -538,88 +674,94 @@ fn html_to_markdown(html: &str) -> String {
                 // Skip these entirely
             }
 
-            // Generic containers - walk children so direct text nodes survive.
-            "div" | "span" | "section" | "main" | "article" | "body" | "html" | "td" | "th"
-            | "tr" | "thead" | "tbody" | "tfoot" | "caption" | "figure" | "figcaption"
-            | "details" | "summary" | "dialog" => {
-                process_children(element, markdown, in_code_block, code_block_lang);
-            }
-
-            // Unknown elements - treat like a generic container.
+            // Generic containers and unknown elements: walk children so
+            // direct text nodes survive. The synthetic html/head/body
+            // wrappers do not count toward the nesting depth.
             _ => {
-                process_children(element, markdown, in_code_block, code_block_lang);
-            }
-        }
-    }
-
-    // Recurse into an element's children: text nodes are kept, element children
-    // are dispatched through `process_element` (which skips noise subtrees).
-    fn process_children(
-        element: &scraper::ElementRef,
-        markdown: &mut String,
-        in_code_block: &mut bool,
-        code_block_lang: &mut String,
-    ) {
-        for child in element.children() {
-            if let Some(text_node) = child.value().as_text() {
-                let text = text_node.text.trim();
-                if !text.is_empty() {
-                    markdown.push_str(text);
-                    markdown.push('\n');
+                let mut children: Vec<_> = element.children().collect();
+                children.reverse();
+                for child in children {
+                    let child_depth = match child.value().as_element() {
+                        Some(child_element)
+                            if matches!(child_element.name(), "html" | "body" | "head") =>
+                        {
+                            depth
+                        }
+                        _ => depth + 1,
+                    };
+                    stack.push((child, child_depth));
                 }
-                continue;
-            }
-            let Some(element_value) = child.value().as_element() else {
-                continue;
-            };
-            if is_noise_element_value(element_value) {
-                continue;
-            }
-            if let Some(child_ref) = ElementRef::wrap(child) {
-                process_element(&child_ref, markdown, in_code_block, code_block_lang);
             }
         }
     }
-
-    // Start processing from the root element
-    let root = document.root_element();
-    process_element(
-        &root,
-        &mut markdown,
-        &mut in_code_block,
-        &mut code_block_lang,
-    );
 
     // Clean up: normalize whitespace
     cleanup_markdown(&markdown)
 }
 
 /// Process list elements (ul/ol), recursing into nested lists with indentation.
-fn process_list(element: &scraper::ElementRef, markdown: &mut String, ordered: bool, depth: usize) {
-    let Ok(li_selector) = Selector::parse(":scope > li") else {
-        return;
-    };
-    let indent = "  ".repeat(depth);
-    for (idx, li) in element.select(&li_selector).enumerate() {
-        let text = list_item_text(&li);
-        if !text.is_empty() {
-            let prefix = if ordered {
-                format!("{}. ", idx + 1)
-            } else {
-                "- ".to_string()
-            };
-            markdown.push_str(&format!("{}{}{}\n", indent, prefix, text));
-        }
-        for child in li.children() {
-            let Some(element_value) = child.value().as_element() else {
-                continue;
-            };
-            let name = element_value.name();
-            if name != "ul" && name != "ol" {
-                continue;
+///
+/// Iterative on an explicit stack: expanding a list pushes its item
+/// tasks interleaved with nested-list tasks in document order. Lists
+/// nested deeper than [`MAX_DOM_DEPTH`] are flattened to a single line
+/// of whitespace-collapsed descendant text instead of item lines, so
+/// deeply nested lists neither grow the call stack nor emit
+/// ever-deeper indentation.
+fn process_list<'a>(element: &ElementRef<'a>, markdown: &mut String, ordered: bool, depth: usize) {
+    enum ListTask<'a> {
+        List(ElementRef<'a>, bool, usize),
+        Item(ElementRef<'a>, bool, usize, usize),
+    }
+
+    let mut stack: Vec<ListTask<'a>> = vec![ListTask::List(*element, ordered, depth)];
+    while let Some(task) = stack.pop() {
+        match task {
+            ListTask::List(list_element, list_ordered, list_depth) => {
+                if list_depth > MAX_DOM_DEPTH {
+                    let text = element_text_filtered(&list_element)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !text.is_empty() {
+                        markdown.push_str(&text);
+                        markdown.push('\n');
+                    }
+                    continue;
+                }
+                let Ok(li_selector) = Selector::parse(":scope > li") else {
+                    continue;
+                };
+                let mut tasks: Vec<ListTask<'a>> = Vec::new();
+                for (idx, li) in list_element.select(&li_selector).enumerate() {
+                    tasks.push(ListTask::Item(li, list_ordered, idx, list_depth));
+                    for child in li.children() {
+                        let Some(element_value) = child.value().as_element() else {
+                            continue;
+                        };
+                        let name = element_value.name();
+                        if name != "ul" && name != "ol" {
+                            continue;
+                        }
+                        if let Some(child_ref) = ElementRef::wrap(child) {
+                            tasks.push(ListTask::List(child_ref, name == "ol", list_depth + 1));
+                        }
+                    }
+                }
+                for task in tasks.into_iter().rev() {
+                    stack.push(task);
+                }
             }
-            if let Some(child_ref) = ElementRef::wrap(child) {
-                process_list(&child_ref, markdown, name == "ol", depth + 1);
+            ListTask::Item(li, item_ordered, idx, item_depth) => {
+                let text = list_item_text(&li);
+                if !text.is_empty() {
+                    let indent = "  ".repeat(item_depth);
+                    let prefix = if item_ordered {
+                        format!("{}. ", idx + 1)
+                    } else {
+                        "- ".to_string()
+                    };
+                    markdown.push_str(&format!("{}{}{}\n", indent, prefix, text));
+                }
             }
         }
     }
@@ -652,14 +794,52 @@ fn list_item_text(li: &scraper::ElementRef) -> String {
 }
 
 /// Process table elements (simplified).
+///
+/// Only rows and cells belonging to this table are emitted: a row must
+/// have `element` as its nearest ancestor table and a cell must have
+/// that row as its nearest ancestor row. For tables without nesting
+/// this matches the previous descendant-select walk exactly; nested
+/// tables contribute their text to the containing cell instead of
+/// splicing their rows into this table, which keeps deeply nested
+/// tables linear instead of quadratic in rows x cells.
 fn process_table(element: &scraper::ElementRef, markdown: &mut String) {
     let mut rows = Vec::new();
+    let root_node = **element;
 
     if let Ok(tr_selector) = Selector::parse("tr") {
         for tr in element.select(&tr_selector) {
+            let mut ancestor = tr.parent();
+            let mut own_table = false;
+            while let Some(parent) = ancestor {
+                if let Some(parent_element) = parent.value().as_element() {
+                    if parent_element.name() == "table" {
+                        own_table = parent == root_node;
+                        break;
+                    }
+                }
+                ancestor = parent.parent();
+            }
+            if !own_table {
+                continue;
+            }
+            let tr_node = *tr;
             let mut cells = Vec::new();
             if let Ok(td_selector) = Selector::parse("td, th") {
                 for td in tr.select(&td_selector) {
+                    let mut ancestor = td.parent();
+                    let mut own_row = false;
+                    while let Some(parent) = ancestor {
+                        if let Some(parent_element) = parent.value().as_element() {
+                            if parent_element.name() == "tr" {
+                                own_row = parent == tr_node;
+                                break;
+                            }
+                        }
+                        ancestor = parent.parent();
+                    }
+                    if !own_row {
+                        continue;
+                    }
                     let text = element_text_filtered(&td).trim().to_string();
                     cells.push(text);
                 }
@@ -699,12 +879,10 @@ fn process_table(element: &scraper::ElementRef, markdown: &mut String) {
     }
 }
 
-/// Extract plain text content (for snippets/search), skipping noise subtrees.
-fn extract_text_content(html: &str) -> String {
-    let document = Html::parse_document(html);
-    let root = document.root_element();
-    let text = element_text_filtered(&root);
-    // Normalize whitespace
+/// Plain text of an element subtree (for snippets/search), skipping
+/// noise subtrees, with whitespace normalized.
+fn normalized_filtered_text(element: &ElementRef<'_>) -> String {
+    let text = element_text_filtered(element);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -986,7 +1164,8 @@ mod tests {
     #[test]
     fn test_extract_text_content() {
         let html = "<html><body><main><h1>Title</h1><p>Paragraph with <strong>bold</strong> text.</p></main></body></html>";
-        let content = extract_text_content(html);
+        let document = Html::parse_document(html);
+        let content = normalized_filtered_text(&document.root_element());
         assert!(content.contains("Title"));
         assert!(content.contains("Paragraph"));
         assert!(content.contains("bold"));
@@ -1084,6 +1263,221 @@ mod tests {
             output.markdown.matches("Nested").count(),
             1,
             "nested item should appear exactly once: {}",
+            output.markdown
+        );
+    }
+
+    fn extract_deep_chain_html(neutral: &str, depth: usize) -> ReaderOutput {
+        let html = format!(
+            "<html><body>{0}<p>DeepMiddleText</p>{1}<p>SiblingAfterText</p></body></html>",
+            format!("<{neutral}>").repeat(depth),
+            format!("</{neutral}>").repeat(depth)
+        );
+        extract_main_content(&html, "https://example.com").unwrap()
+    }
+
+    fn assert_deep_chain_output(output: &ReaderOutput) {
+        assert!(
+            output.markdown.contains("DeepMiddleText"),
+            "deep text lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("SiblingAfterText"),
+            "sibling after deep chain lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.content.contains("DeepMiddleText"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("SiblingAfterText"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn test_reader_deep_div_chain() {
+        // Pure <div> nesting at a depth the debug test suite can parse
+        // quickly (see the ignored 100k test below).
+        assert_deep_chain_output(&extract_deep_chain_html("div", 4_000));
+    }
+
+    #[test]
+    fn test_reader_deep_span_chain_100k() {
+        assert_deep_chain_output(&extract_deep_chain_html("span", 100_000));
+    }
+
+    #[test]
+    #[ignore = "html5ever checks the p-in-button-scope for every <div> start tag by scanning the open-element stack, so parsing is O(depth^2): measured 31s for 16k divs in debug (~20min extrapolated at 100k). Run explicitly with --ignored, preferably --release."]
+    fn test_reader_deep_div_chain_100k() {
+        assert_deep_chain_output(&extract_deep_chain_html("div", 100_000));
+    }
+
+    #[test]
+    fn test_reader_depth_boundary_255_256_257() {
+        // The <p> sits at depth n+1 below the synthetic body wrapper:
+        // depth 256 (n=255) keeps structural formatting, depth 257+
+        // (n=256 and n=257) is flattened to plain text. The sibling
+        // after the chain is structural in every case.
+        for (n, structural) in [(255, true), (256, false), (257, false)] {
+            let html = format!(
+                "<html><body>{}<p><strong>DeepWord</strong></p>{}<p><strong>SiblingWord</strong></p></body></html>",
+                "<div>".repeat(n),
+                "</div>".repeat(n)
+            );
+
+            let output = extract_main_content(&html, "https://example.com").unwrap();
+            assert!(
+                output.markdown.contains("**SiblingWord**"),
+                "n={n} sibling lost formatting: {}",
+                output.markdown
+            );
+            assert!(
+                output.markdown.contains("DeepWord"),
+                "n={n} deep text lost: {}",
+                output.markdown
+            );
+            if structural {
+                assert!(
+                    output.markdown.contains("**DeepWord**"),
+                    "n={n} expected structural formatting: {}",
+                    output.markdown
+                );
+            } else {
+                assert!(
+                    !output.markdown.contains("**DeepWord**"),
+                    "n={n} expected flattened text: {}",
+                    output.markdown
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_reader_mixed_deep_tags() {
+        let cycle = ["div", "span", "section", "article"];
+        let mut html = String::from("<html><body><main>");
+        let mut tags: Vec<&str> = Vec::new();
+        for i in 0..4_000 {
+            let tag = cycle[i % cycle.len()];
+            tags.push(tag);
+            html.push_str(&format!("<{tag}>"));
+        }
+        html.push_str("<p>MixedDeepText</p>");
+        for tag in tags.iter().rev() {
+            html.push_str(&format!("</{tag}>"));
+        }
+        html.push_str("<p>MixedSiblingText</p></main></body></html>");
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("MixedDeepText"),
+            "deep mixed text lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("MixedSiblingText"),
+            "mixed sibling lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.content.contains("MixedDeepText"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("MixedSiblingText"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn test_reader_deep_nested_list() {
+        let depth = 1_000;
+        let mut html = String::from("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<ul><li>LevelItem");
+        }
+        html.push_str("DeepListText");
+        html.push_str(&"</li></ul>".repeat(depth));
+        html.push_str("<p>ListSibling</p></body></html>");
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("- LevelItem"),
+            "{}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("DeepListText"),
+            "deepest list text lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("ListSibling"),
+            "sibling after deep list lost: {}",
+            output.markdown
+        );
+    }
+
+    #[test]
+    fn test_reader_deep_nested_table() {
+        let depth = 1_000;
+        let html = format!(
+            "<html><body>{}DeepCellText{}<p>TableSibling</p></body></html>",
+            "<table><tr><td>".repeat(depth),
+            "</td></tr></table>".repeat(depth)
+        );
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("DeepCellText"),
+            "deep cell text lost: {}",
+            output.markdown
+        );
+        assert!(
+            output.markdown.contains("TableSibling"),
+            "sibling after deep table lost: {}",
+            output.markdown
+        );
+    }
+
+    #[test]
+    fn test_reader_deep_inline_wrappers_flatten_past_cap() {
+        let html = format!(
+            "<html><body><p>{}InlineDeepText{}</p></body></html>",
+            "<strong>".repeat(1_000),
+            "</strong>".repeat(1_000)
+        );
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("InlineDeepText"),
+            "deep inline text lost: {}",
+            output.markdown
+        );
+        // 256 strong wrappers stay structural (2 asterisks per side
+        // each); everything deeper is flattened to plain text.
+        assert_eq!(output.markdown.matches("**").count(), 512);
+    }
+
+    #[test]
+    fn test_reader_deep_inline_span_chain() {
+        let html = format!(
+            "<html><body><p>{}SpanDeepText{}</p></body></html>",
+            "<span>".repeat(5_000),
+            "</span>".repeat(5_000)
+        );
+
+        let output = extract_main_content(&html, "https://example.com").unwrap();
+        assert!(
+            output.markdown.contains("SpanDeepText"),
+            "deep span text lost: {}",
             output.markdown
         );
     }

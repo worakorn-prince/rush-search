@@ -163,7 +163,14 @@ In pipeline terms:
   cookie, newsletter, promo, banner, social, share, related, comments, scripts,
   styles, nav, header, footer, …), preserves direct text nodes, converts
   headings/paragraphs/lists/blockquotes/tables/code/images/links to Markdown,
-  and emits clean plain text for snippets.
+  and emits clean plain text for snippets. Reader and structured-data
+  extraction (`src/structured.rs`) walk the DOM on explicit stacks with a
+  hard structural nesting ceiling of 256 element levels
+  (`MAX_DOM_DEPTH`): content nested deeper is flattened to its descendant
+  text (reader) or left unattributed (structured microdata `itemprop`
+  values), and extraction always continues with following siblings
+  instead of aborting the page — so a page nested arbitrarily deep
+  cannot overflow the stack and take down the server.
 - **Truncation**: content longer than the effective character cap is cut and a
   notice stating how many characters were dropped is appended.
 
