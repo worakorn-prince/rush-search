@@ -1,7 +1,7 @@
 //! Crossref search engine implementation.
 //! Uses the public `/works` REST API, which returns scholarly metadata as JSON.
 
-use crate::categories::{SearchCategory, SearchFilters};
+use crate::categories::{SearchCategory, SearchFilters, freshness_cutoff_date};
 use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
@@ -96,13 +96,17 @@ impl Engine for CrossrefEngine {
         &self,
         query: &str,
         max_results: usize,
-        _filters: Option<&SearchFilters>,
+        filters: Option<&SearchFilters>,
     ) -> String {
         let rows = max_results.clamp(1, 50);
+        let freshness_filter = freshness_cutoff_date(filters)
+            .map(|date| format!("&filter=from-pub-date:{date}"))
+            .unwrap_or_default();
         format!(
-            "https://api.crossref.org/works?query={}&rows={}&select=DOI,title,abstract,published,container-title,URL,author",
+            "https://api.crossref.org/works?query={}&rows={}&select=DOI,title,abstract,published,container-title,URL,author{}",
             urlencoding::encode(query),
-            rows
+            rows,
+            freshness_filter
         )
     }
 
@@ -273,6 +277,46 @@ mod tests {
         assert!(url.contains("query=rust%20programming"));
         assert!(url.contains("rows=5"));
         assert!(url.contains("select=DOI,title,abstract,published,container-title,URL,author"));
+    }
+
+    #[test]
+    fn test_build_url_crossref_freshness_pushdown() {
+        let engine = test_engine();
+        let no_filters = engine.build_url("rust programming", 5, None);
+        assert!(!no_filters.contains("from-pub-date"), "{no_filters}");
+        let all = engine.build_url(
+            "rust programming",
+            5,
+            Some(&SearchFilters {
+                freshness: Some("ทั้งหมด".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert!(!all.contains("from-pub-date"), "{all}");
+
+        for (label, days) in [("วันนี้", 1i64), ("สัปดาห์นี้", 7), ("เดือนนี้", 30)]
+        {
+            let url = engine.build_url(
+                "rust programming",
+                5,
+                Some(&SearchFilters {
+                    freshness: Some(label.to_string()),
+                    ..Default::default()
+                }),
+            );
+            let start = url
+                .find("filter=from-pub-date:")
+                .expect("freshness filter param present");
+            let date_str = &url[start + "filter=from-pub-date:".len()..];
+            let date =
+                NaiveDate::parse_from_str(&date_str[..10], "%Y-%m-%d").expect("cutoff date parses");
+            let diff = (Utc::now().date_naive() - date).num_days();
+            assert!(
+                diff == days || diff == days + 1,
+                "{label}: cutoff {date} diff {diff} != {days}"
+            );
+            assert!(url.contains("rows=5"), "{url}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 #![allow(unused_imports)]
 
 use crate::cache::Cache;
-use crate::categories::{SearchFilters, matches_filters};
+use crate::categories::{SearchCategory, SearchFilters, matches_filters};
 use crate::config::HealthConfig;
 use crate::dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
 use crate::engines::{Engine, EngineRegistry, SearchResult};
@@ -67,6 +67,23 @@ impl Default for AggregatorOptions {
             rescue_max_engines: 3,
         }
     }
+}
+
+fn requested_categories(filters: Option<&SearchFilters>) -> Vec<SearchCategory> {
+    filters
+        .and_then(|filters| filters.categories.clone())
+        .filter(|categories| !categories.is_empty())
+        .unwrap_or_default()
+}
+
+fn engine_matches_requested_categories(
+    engine_categories: &[SearchCategory],
+    requested: &[SearchCategory],
+) -> bool {
+    requested.is_empty()
+        || engine_categories
+            .iter()
+            .any(|category| requested.contains(category))
 }
 
 /// Outcome of one fan-out pass: the successful engines' (non-empty)
@@ -377,6 +394,23 @@ impl Aggregator {
             }
         }
 
+        let requested = requested_categories(options.filters.as_ref());
+        if !requested.is_empty()
+            && !self
+                .registry
+                .iter()
+                .any(|engine| engine_matches_requested_categories(&engine.categories(), &requested))
+        {
+            let labels: Vec<String> = requested.iter().map(ToString::to_string).collect();
+            return Err(AppError::EngineError {
+                engine: "all engines".to_string(),
+                message: format!(
+                    "no search engines available for requested categories: {}",
+                    labels.join(", ")
+                ),
+            });
+        }
+
         // 1. Fan-out to all available engines (respecting circuit breakers).
         //    Purely async: each guard decision is awaited in turn — no
         //    blocking executor inside the async runtime. The guard travels
@@ -384,6 +418,9 @@ impl Aggregator {
         let mut engines_to_query: Vec<(Arc<dyn Engine>, Option<ProbeGuard>)> = Vec::new();
         let mut skipped_names: Vec<String> = Vec::new();
         for engine in self.registry.iter() {
+            if !engine_matches_requested_categories(&engine.categories(), &requested) {
+                continue;
+            }
             let (allowed, guard) = match self.circuit_breakers.get(engine.name()) {
                 Some(breaker) => match breaker.can_attempt_with_guard().await {
                     Some(guard) => (true, Some(guard)),
@@ -812,12 +849,16 @@ impl Aggregator {
         // Find fallback engines (engines in registry but not in primary),
         // awaiting each circuit-breaker guard decision in turn (purely
         // async); each guard then travels with its engine's job.
+        let requested = requested_categories(options.filters.as_ref());
         let mut fallback_engines: Vec<(Arc<dyn Engine>, Option<ProbeGuard>)> = Vec::new();
         for engine in self.registry.iter() {
             if fallback_engines.len() >= options.rescue_max_engines {
                 break;
             }
             if primary.contains(engine.name()) {
+                continue;
+            }
+            if !engine_matches_requested_categories(&engine.categories(), &requested) {
                 continue;
             }
             let (allowed, guard) = match self.circuit_breakers.get(engine.name()) {
@@ -873,6 +914,7 @@ mod tests {
         active: Option<Arc<AtomicUsize>>,
         max_active: Option<Arc<AtomicUsize>>,
         calls: Option<Arc<AtomicUsize>>,
+        engine_categories: Vec<SearchCategory>,
     }
 
     impl FakeEngine {
@@ -886,11 +928,17 @@ mod tests {
                 active: None,
                 max_active: None,
                 calls: None,
+                engine_categories: vec![SearchCategory::Web],
             }
         }
 
         fn with_call_counter(mut self, calls: Arc<AtomicUsize>) -> Self {
             self.calls = Some(calls);
+            self
+        }
+
+        fn with_categories(mut self, categories: Vec<SearchCategory>) -> Self {
+            self.engine_categories = categories;
             self
         }
 
@@ -925,6 +973,7 @@ mod tests {
                 active: None,
                 max_active: None,
                 calls: None,
+                engine_categories: vec![SearchCategory::Web],
             }
         }
     }
@@ -935,7 +984,7 @@ mod tests {
         }
 
         fn categories(&self) -> Vec<SearchCategory> {
-            vec![SearchCategory::Web]
+            self.engine_categories.clone()
         }
 
         fn description(&self) -> &str {
@@ -2036,7 +2085,9 @@ mod tests {
         cache: Option<Arc<Cache>>,
     ) -> (Aggregator, Arc<EngineStats>) {
         let registry = make_registry_with_engines(vec![Arc::new(
-            FakeEngine::new("counted", 2).with_call_counter(calls),
+            FakeEngine::new("counted", 2)
+                .with_call_counter(calls)
+                .with_categories(vec![SearchCategory::Web, SearchCategory::News]),
         )]);
         let stats = Arc::new(EngineStats::new());
         let agg = Aggregator::new_with_engine_stats(
@@ -2262,12 +2313,14 @@ mod tests {
             Arc::new(
                 FakeEngine::new("primary", 0)
                     .with_results(web_results("primary", 2))
-                    .with_call_counter(primary_calls),
+                    .with_call_counter(primary_calls)
+                    .with_categories(vec![SearchCategory::News]),
             ),
             Arc::new(
                 FakeEngine::new("fallback", 0)
                     .with_results(web_results("fallback", 1))
-                    .with_call_counter(fallback_calls),
+                    .with_call_counter(fallback_calls)
+                    .with_categories(vec![SearchCategory::News]),
             ),
         ]);
         let mut agg = Aggregator::new(
@@ -2353,7 +2406,8 @@ mod tests {
             Arc::new(
                 FakeEngine::new("fallback", 0)
                     .with_results(web_results("fallback", 1))
-                    .with_call_counter(Arc::clone(&fallback_calls)),
+                    .with_call_counter(Arc::clone(&fallback_calls))
+                    .with_categories(vec![SearchCategory::News]),
             ),
         ]);
         let agg = Aggregator::new(
@@ -2377,5 +2431,107 @@ mod tests {
         assert_eq!(rescued[0].engine, "fallback");
         assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_category_pushdown_queries_only_intersecting_engines() {
+        let web_calls = Arc::new(AtomicUsize::new(0));
+        let news_calls = Arc::new(AtomicUsize::new(0));
+        let mut news_result = make_result(
+            "newsby",
+            0,
+            "Distinctive news topic for pushdown",
+            "https://fake.test/newsby/0",
+            "A sufficiently long and distinctive snippet for this fake result",
+        );
+        news_result.category = Some(SearchCategory::News);
+        let registry = make_registry_with_engines(vec![
+            Arc::new(
+                FakeEngine::new("webby", 0)
+                    .with_results(web_results("webby", 1))
+                    .with_call_counter(Arc::clone(&web_calls))
+                    .with_categories(vec![SearchCategory::Web]),
+            ),
+            Arc::new(
+                FakeEngine::new("newsby", 0)
+                    .with_results(vec![news_result])
+                    .with_call_counter(Arc::clone(&news_calls))
+                    .with_categories(vec![SearchCategory::News]),
+            ),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+        let options = AggregatorOptions {
+            filters: Some(SearchFilters {
+                categories: Some(vec![SearchCategory::News]),
+                ..Default::default()
+            }),
+            rescue_enabled: false,
+            ..Default::default()
+        };
+
+        let results = agg
+            .search_with_options("pushdown query", &options)
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].engine, "newsby");
+        assert_eq!(
+            web_calls.load(Ordering::SeqCst),
+            0,
+            "web engine must not be called"
+        );
+        assert_eq!(news_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            stats.get("webby").is_none(),
+            "web engine must not be recorded"
+        );
+        assert_eq!(stats.get("newsby").expect("news recorded").successes, 1);
+    }
+
+    #[tokio::test]
+    async fn test_category_pushdown_no_matching_engine_errors_before_fan_out() {
+        let web_calls = Arc::new(AtomicUsize::new(0));
+        let registry = make_registry_with_engines(vec![Arc::new(
+            FakeEngine::new("webby", 1)
+                .with_call_counter(Arc::clone(&web_calls))
+                .with_categories(vec![SearchCategory::Web]),
+        )]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+        let options = AggregatorOptions {
+            filters: Some(SearchFilters {
+                categories: Some(vec![SearchCategory::News]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let result = agg.search_with_options("pushdown query", &options).await;
+        match result {
+            Err(AppError::EngineError { message, .. }) => {
+                assert!(
+                    message.contains("no search engines available for requested categories"),
+                    "got: {message}"
+                );
+                assert!(message.contains("news"), "got: {message}");
+            }
+            other => panic!("expected EngineError, got {other:?}"),
+        }
+        assert_eq!(web_calls.load(Ordering::SeqCst), 0);
+        assert!(stats.get("webby").is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! OpenAlex search engine implementation.
 //! Uses the public `/works` REST API, which returns scholarly works as JSON.
 
-use crate::categories::{SearchCategory, SearchFilters};
+use crate::categories::{SearchCategory, SearchFilters, freshness_cutoff_date};
 use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
@@ -127,18 +127,22 @@ impl Engine for OpenAlexEngine {
         &self,
         query: &str,
         max_results: usize,
-        _filters: Option<&SearchFilters>,
+        filters: Option<&SearchFilters>,
     ) -> String {
         let per_page = max_results.clamp(1, 50);
         // `select=` restricts the payload to exactly what the parser reads
         // (id/doi/display_name/title/publication_date/publication_year/
         // authorships/primary_location) so large unused fields such as the
         // inverted-index abstract cannot push results past the byte cap.
+        let freshness_filter = freshness_cutoff_date(filters)
+            .map(|date| format!("&filter=from_publication_date:{date}"))
+            .unwrap_or_default();
         format!(
-            "https://api.openalex.org/works?search={}&per-page={}&select={}",
+            "https://api.openalex.org/works?search={}&per-page={}&select={}{}",
             urlencoding::encode(query),
             per_page,
-            OPENALEX_SELECT_FIELDS
+            OPENALEX_SELECT_FIELDS,
+            freshness_filter
         )
     }
 
@@ -303,6 +307,48 @@ mod tests {
             assert!(
                 OPENALEX_SELECT_FIELDS.split(',').any(|f| f == field),
                 "select missing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_url_openalex_freshness_pushdown() {
+        let engine = test_engine();
+        let no_filters = engine.build_url("rust programming", 5, None);
+        assert!(
+            !no_filters.contains("from_publication_date"),
+            "{no_filters}"
+        );
+        let all = engine.build_url(
+            "rust programming",
+            5,
+            Some(&SearchFilters {
+                freshness: Some("ทั้งหมด".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert!(!all.contains("from_publication_date"), "{all}");
+
+        for (label, days) in [("วันนี้", 1i64), ("สัปดาห์นี้", 7), ("เดือนนี้", 30)]
+        {
+            let url = engine.build_url(
+                "rust programming",
+                5,
+                Some(&SearchFilters {
+                    freshness: Some(label.to_string()),
+                    ..Default::default()
+                }),
+            );
+            let start = url
+                .find("filter=from_publication_date:")
+                .expect("freshness filter param present");
+            let date_str = &url[start + "filter=from_publication_date:".len()..];
+            let date =
+                NaiveDate::parse_from_str(&date_str[..10], "%Y-%m-%d").expect("cutoff date parses");
+            let diff = (Utc::now().date_naive() - date).num_days();
+            assert!(
+                diff == days || diff == days + 1,
+                "{label}: cutoff {date} diff {diff} != {days}"
             );
         }
     }

@@ -66,9 +66,9 @@ impl FromStr for SearchCategory {
 pub struct SearchFilters {
     /// Only results in these categories are kept.
     pub categories: Option<Vec<SearchCategory>>,
-    /// Only results whose domain contains one of these strings.
+    /// Only results whose host equals one of these domains or is a subdomain of it.
     pub include_domains: Option<Vec<String>>,
-    /// Results whose domain contains one of these strings are dropped.
+    /// Results whose host equals one of these domains or is a subdomain of it are dropped.
     pub exclude_domains: Option<Vec<String>>,
     /// Keep results whose title or snippet contains this text (case-insensitive).
     pub include_text: Option<String>,
@@ -90,15 +90,35 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
+fn normalize_domain_pattern(pattern: &str) -> String {
+    let mut normalized = pattern.trim().to_lowercase();
+    if let Some(rest) = normalized.strip_prefix("*.") {
+        normalized = rest.to_string();
+    }
+    normalized = normalized
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .trim()
+        .to_string();
+    normalized
+}
+
+fn domain_matches(host: &str, pattern: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_lowercase();
+    let pattern = normalize_domain_pattern(pattern);
+    if host.is_empty() || pattern.is_empty() {
+        return false;
+    }
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
 /// Freshness match against a result's publication timestamp.
 /// Accepts "วันนี้" (last 24h), "สัปดาห์นี้" (last 7 days), "เดือนนี้"
 /// (last 30 days), "ทั้งหมด" (no limit). Unknown labels accept everything.
-/// Results without a timestamp pass leniently, because most engines omit
-/// dates and dropping them would empty the result set.
+/// Results without a timestamp fail the dated labels: a freshness filter
+/// cannot claim an undated result is recent. The aggregator's relaxed
+/// rescue pass still applies when strict filtering empties the result set.
 fn matches_freshness(freshness: &str, published: Option<DateTime<Utc>>) -> bool {
-    let Some(published) = published else {
-        return true;
-    };
     let max_age = match freshness.trim() {
         "วันนี้" => chrono::Duration::hours(24),
         "สัปดาห์นี้" => chrono::Duration::days(7),
@@ -106,7 +126,37 @@ fn matches_freshness(freshness: &str, published: Option<DateTime<Utc>>) -> bool 
         "ทั้งหมด" => return true,
         _ => return true,
     };
+    let Some(published) = published else {
+        return false;
+    };
     Utc::now() - published <= max_age
+}
+
+pub(crate) fn freshness_cutoff_date(filters: Option<&SearchFilters>) -> Option<String> {
+    let label = filters?.freshness.as_deref()?.trim();
+    let days = match label {
+        "วันนี้" => 1,
+        "สัปดาห์นี้" => 7,
+        "เดือนนี้" => 30,
+        _ => return None,
+    };
+    Some(
+        (Utc::now() - chrono::Duration::days(days))
+            .format("%Y-%m-%d")
+            .to_string(),
+    )
+}
+
+pub(crate) fn freshness_df_value(filters: Option<&SearchFilters>) -> &'static str {
+    match filters
+        .and_then(|filters| filters.freshness.as_deref())
+        .map(str::trim)
+    {
+        Some("วันนี้") => "d",
+        Some("สัปดาห์นี้") => "w",
+        Some("เดือนนี้") => "m",
+        _ => "",
+    }
 }
 
 /// Test whether a search result matches the given filters.
@@ -123,12 +173,12 @@ pub fn matches_filters(result: &SearchResult, filters: &SearchFilters) -> bool {
     // Domain include/exclude filters.
     let domain = domain_of(&result.url).unwrap_or_default();
     if let Some(include) = &filters.include_domains {
-        if !include.iter().any(|d| domain.contains(&d.to_lowercase())) {
+        if !include.iter().any(|d| domain_matches(&domain, d)) {
             return false;
         }
     }
     if let Some(exclude) = &filters.exclude_domains {
-        if exclude.iter().any(|d| domain.contains(&d.to_lowercase())) {
+        if exclude.iter().any(|d| domain_matches(&domain, d)) {
             return false;
         }
     }
@@ -273,7 +323,7 @@ mod tests {
 
     #[test]
     fn test_matches_filters_freshness_accepts_all() {
-        let result = sample_result();
+        let result = result_published(chrono::Duration::hours(2));
         for f in ["วันนี้", "สัปดาห์นี้", "เดือนนี้", "ทั้งหมด"]
         {
             let filters = SearchFilters {
@@ -339,14 +389,79 @@ mod tests {
     }
 
     #[test]
-    fn test_freshness_without_date_passes_leniently() {
+    fn test_freshness_without_date_fails_strict_labels() {
         let result = sample_result();
         for f in ["วันนี้", "สัปดาห์นี้", "เดือนนี้"]
         {
             assert!(
-                matches_filters(&result, &freshness_filters(f)),
-                "undated result should pass '{f}'"
+                !matches_filters(&result, &freshness_filters(f)),
+                "undated result must fail strict freshness '{f}'"
             );
         }
+        assert!(matches_filters(&result, &freshness_filters("ทั้งหมด")));
+        assert!(matches_filters(&result, &freshness_filters("ไม่รู้จัก")));
+    }
+
+    #[test]
+    fn test_matches_filters_domain_exact_or_subdomain_only() {
+        fn result_with_url(url: &str) -> SearchResult {
+            SearchResult {
+                url: url.to_string(),
+                ..sample_result()
+            }
+        }
+
+        let include_github = SearchFilters {
+            include_domains: Some(vec!["github.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(matches_filters(
+            &result_with_url("https://github.com/rust-lang/rust"),
+            &include_github
+        ));
+        assert!(matches_filters(
+            &result_with_url("https://api.github.com/repos"),
+            &include_github
+        ));
+        assert!(!matches_filters(
+            &result_with_url("https://github.com.evil.example/phish"),
+            &include_github
+        ));
+        assert!(!matches_filters(
+            &result_with_url("https://notgithub.com/phish"),
+            &include_github
+        ));
+
+        for pattern in [" .github.com ", "*.github.com", "GITHUB.COM."] {
+            let filters = SearchFilters {
+                include_domains: Some(vec![pattern.to_string()]),
+                ..Default::default()
+            };
+            assert!(
+                matches_filters(&result_with_url("https://api.github.com/repos"), &filters),
+                "pattern {pattern:?} should match a github.com subdomain"
+            );
+            assert!(
+                !matches_filters(&result_with_url("https://notgithub.com/phish"), &filters),
+                "pattern {pattern:?} must not match notgithub.com"
+            );
+        }
+
+        let exclude_github = SearchFilters {
+            exclude_domains: Some(vec!["github.com".to_string()]),
+            ..Default::default()
+        };
+        assert!(!matches_filters(
+            &result_with_url("https://api.github.com/repos"),
+            &exclude_github
+        ));
+        assert!(matches_filters(
+            &result_with_url("https://github.com.evil.example/phish"),
+            &exclude_github
+        ));
+        assert!(matches_filters(
+            &result_with_url("https://notgithub.com/phish"),
+            &exclude_github
+        ));
     }
 }

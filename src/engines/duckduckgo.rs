@@ -3,7 +3,7 @@
 
 #![allow(unused_imports)]
 
-use crate::categories::{SearchCategory, SearchFilters};
+use crate::categories::{SearchCategory, SearchFilters, freshness_df_value};
 use crate::engines::base::SearchResult;
 use crate::engines::base::{Engine, engine_parse_error, unwrap_redirect_url};
 use crate::error::AppError;
@@ -53,12 +53,13 @@ impl Engine for DuckDuckGoEngine {
         &self,
         query: &str,
         _max_results: usize,
-        _filters: Option<&SearchFilters>,
+        filters: Option<&SearchFilters>,
     ) -> String {
         let encoded_query = urlencoding::encode(query);
         format!(
-            "https://html.duckduckgo.com/html/?q={}&kl=us-en&df=",
-            encoded_query
+            "https://html.duckduckgo.com/html/?q={}&kl=us-en&df={}",
+            encoded_query,
+            freshness_df_value(filters)
         )
     }
 
@@ -318,6 +319,47 @@ mod tests {
                     .map(|(_, value)| value.as_str()),
                 Some("us-en")
             );
+        }
+    }
+
+    #[test]
+    fn test_build_url_duckduckgo_freshness_pushdown() {
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        fn df_param(url: &str) -> String {
+            let parsed = url::Url::parse(url).expect("built URL parses");
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "df")
+                .map(|(_, value)| value.into_owned())
+                .expect("df param present")
+        }
+
+        assert_eq!(
+            df_param(&engine.build_url("rust programming", 10, None)),
+            ""
+        );
+        let all = engine.build_url(
+            "rust programming",
+            10,
+            Some(&SearchFilters {
+                freshness: Some("ทั้งหมด".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(df_param(&all), "");
+
+        for (label, expected_df) in [("วันนี้", "d"), ("สัปดาห์นี้", "w"), ("เดือนนี้", "m")]
+        {
+            let url = engine.build_url(
+                "rust programming",
+                10,
+                Some(&SearchFilters {
+                    freshness: Some(label.to_string()),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(df_param(&url), expected_df, "{label}: {url}");
         }
     }
 

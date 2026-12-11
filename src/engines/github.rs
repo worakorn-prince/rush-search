@@ -1,7 +1,7 @@
 //! GitHub repository search engine implementation.
 //! Uses the public `/search/repositories` REST API without authentication.
 
-use crate::categories::{SearchCategory, SearchFilters};
+use crate::categories::{SearchCategory, SearchFilters, freshness_cutoff_date};
 use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
@@ -97,12 +97,16 @@ impl Engine for GitHubEngine {
         &self,
         query: &str,
         max_results: usize,
-        _filters: Option<&SearchFilters>,
+        filters: Option<&SearchFilters>,
     ) -> String {
         let per_page = max_results.clamp(1, 100);
+        let effective_query = match freshness_cutoff_date(filters) {
+            Some(date) => format!("{query} created:>={date}"),
+            None => query.to_string(),
+        };
         format!(
             "https://api.github.com/search/repositories?q={}&per_page={}&sort=stars&order=desc",
-            urlencoding::encode(query),
+            urlencoding::encode(&effective_query),
             per_page
         )
     }
@@ -265,6 +269,56 @@ mod tests {
         assert!(url.contains("per_page=5"));
         assert!(url.contains("sort=stars"));
         assert!(url.contains("order=desc"));
+    }
+
+    #[test]
+    fn test_build_url_github_freshness_pushdown() {
+        let engine = test_engine();
+        fn query_param(url: &str) -> String {
+            let parsed = url::Url::parse(url).expect("built URL parses");
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "q")
+                .map(|(_, value)| value.into_owned())
+                .expect("q param present")
+        }
+
+        assert_eq!(
+            query_param(&engine.build_url("rust programming", 5, None)),
+            "rust programming"
+        );
+        let all = engine.build_url(
+            "rust programming",
+            5,
+            Some(&SearchFilters {
+                freshness: Some("ทั้งหมด".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(query_param(&all), "rust programming");
+
+        for (label, days) in [("วันนี้", 1i64), ("สัปดาห์นี้", 7), ("เดือนนี้", 30)]
+        {
+            let url = engine.build_url(
+                "rust programming",
+                5,
+                Some(&SearchFilters {
+                    freshness: Some(label.to_string()),
+                    ..Default::default()
+                }),
+            );
+            let q = query_param(&url);
+            let date_str = q
+                .strip_prefix("rust programming created:>=")
+                .unwrap_or_else(|| panic!("{label}: unexpected q {q:?}"));
+            let date = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                .expect("cutoff date parses");
+            let diff = (Utc::now().date_naive() - date).num_days();
+            assert!(
+                diff == days || diff == days + 1,
+                "{label}: cutoff {date} diff {diff} != {days}"
+            );
+        }
     }
 
     #[test]

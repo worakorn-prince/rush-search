@@ -390,7 +390,8 @@ Tool argument notes:
   arXiv, Crossref, OpenAlex, PubMed and Semantic Scholar tag theirs as
   `academic`; GitHub tags its results as `code`; and GDELT tags its results
   as `news`. Filtering on a category no engine produces (for example
-  `finance`) returns no results. Semantic Scholar and GDELT are keyless
+  `finance`) fails immediately with an error that no search engines are
+  available for the requested categories. Semantic Scholar and GDELT are keyless
   best-effort endpoints and may be rate-limited by their providers.
 - `freshness` accepts `"วันนี้"` (today), `"สัปดาห์นี้"` (this week),
   `"เดือนนี้"` (this month), `"ทั้งหมด"` (all); anything else is treated

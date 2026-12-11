@@ -201,7 +201,8 @@ pub fn resolve_identifier(raw: &str) -> Result<String, AppError> {
     if let Some(rest) = stripped_prefix_case(trimmed, "https://arxiv.org/abs/") {
         let id = rest.trim().trim_end_matches('/');
         if is_arxiv_id(id) {
-            return Ok(format!("https://doi.org/10.48550/arXiv.{id}"));
+            let (base_id, _version) = split_arxiv_version(id);
+            return Ok(format!("https://doi.org/10.48550/arXiv.{base_id}"));
         }
         return Err(AppError::ConfigError(format!(
             "unsupported identifier '{raw}'"
@@ -210,7 +211,8 @@ pub fn resolve_identifier(raw: &str) -> Result<String, AppError> {
 
     // arXiv bare id: \d{4}.\d{4,5}(v\d+)?
     if is_arxiv_id(trimmed) {
-        return Ok(format!("https://doi.org/10.48550/arXiv.{trimmed}"));
+        let (base_id, _version) = split_arxiv_version(trimmed);
+        return Ok(format!("https://doi.org/10.48550/arXiv.{base_id}"));
     }
 
     // OpenAlex URL: https://openalex.org/W<digits>
@@ -287,6 +289,18 @@ fn is_openalex_id(s: &str) -> bool {
         return false;
     }
     bytes[1..].iter().all(|b| b.is_ascii_digit()) && !bytes[1..].is_empty()
+}
+
+fn is_openalex_identifier(identifier: &str) -> bool {
+    let trimmed = identifier.trim();
+    if is_openalex_id(trimmed) {
+        return true;
+    }
+    if let Some(rest) = stripped_prefix_case(trimmed, "https://openalex.org/") {
+        let id = rest.trim().trim_end_matches('/');
+        return is_openalex_id(id);
+    }
+    false
 }
 
 /// Parse an OpenAlex work JSON value into a [`PaperNode`].
@@ -581,12 +595,14 @@ fn extract_doi_from_identifier(identifier: &str) -> Option<String> {
     if let Some(rest) = stripped_prefix_case(trimmed, "https://arxiv.org/abs/") {
         let id = rest.trim().trim_end_matches('/');
         if is_arxiv_id(id) {
-            return Some(format!("10.48550/arXiv.{id}"));
+            let (base_id, _version) = split_arxiv_version(id);
+            return Some(format!("10.48550/arXiv.{base_id}"));
         }
         return None;
     }
     if is_arxiv_id(trimmed) {
-        return Some(format!("10.48550/arXiv.{trimmed}"));
+        let (base_id, _version) = split_arxiv_version(trimmed);
+        return Some(format!("10.48550/arXiv.{base_id}"));
     }
     None
 }
@@ -741,7 +757,9 @@ async fn apply_semantic_scholar_fallback(
 ///
 /// When OpenAlex cannot resolve the root, Crossref is tried as the root
 /// fallback (see [`fetch_crossref_root`]) and `source` becomes
-/// `"crossref"` with a warning noting the fallback. Whenever a requested
+/// `"crossref"` with a warning noting the fallback — except for OpenAlex
+/// W-id identifiers, which fail immediately instead of being searched as a
+/// Crossref title. Whenever a requested
 /// references/citations side comes back empty from OpenAlex (including
 /// citations skipped because the root id is not an OpenAlex id), Semantic
 /// Scholar is tried to fill that side; sides that stay empty keep their
@@ -816,6 +834,11 @@ pub async fn fetch_paper_graph_with_config(
             Ok(graph)
         }
         Err(openalex_err) => {
+            if is_openalex_identifier(identifier) {
+                return Err(AppError::FetchError(format!(
+                    "OpenAlex root lookup failed for OpenAlex identifier '{identifier}': {openalex_err}"
+                )));
+            }
             let root = fetch_crossref_root(http, &config.crossref_base_url, identifier)
                 .await
                 .map_err(|e| {
@@ -935,7 +958,7 @@ async fn fetch_references(
             nodes.push(node);
         }
     }
-    let truncated = raw_count > limit;
+    let truncated = referenced.len() > raw_count || referenced.len() > limit;
     if nodes.len() > limit {
         nodes.truncate(limit);
     }
@@ -1115,11 +1138,23 @@ mod tests {
         );
         assert_eq!(
             resolve_identifier("2305.12345v2").unwrap(),
-            "https://doi.org/10.48550/arXiv.2305.12345v2"
+            "https://doi.org/10.48550/arXiv.2305.12345"
         );
         assert_eq!(
             resolve_identifier("https://arxiv.org/abs/2305.12345").unwrap(),
             "https://doi.org/10.48550/arXiv.2305.12345"
+        );
+        assert_eq!(
+            resolve_identifier("https://arxiv.org/abs/2305.12345v2").unwrap(),
+            "https://doi.org/10.48550/arXiv.2305.12345"
+        );
+        assert_eq!(
+            extract_doi_from_identifier("2305.12345v3").as_deref(),
+            Some("10.48550/arXiv.2305.12345")
+        );
+        assert_eq!(
+            extract_doi_from_identifier("https://arxiv.org/abs/2305.12345v3").as_deref(),
+            Some("10.48550/arXiv.2305.12345")
         );
     }
 
@@ -1684,6 +1719,115 @@ mod tests {
             graph.warnings.iter().any(|w| w.contains("Crossref")),
             "warnings: {:?}",
             graph.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openalex_w_id_root_failure_never_calls_crossref() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let crossref_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let crossref_calls_for_handler = std::sync::Arc::clone(&crossref_calls);
+        let openalex = spawn_loopback(not_found);
+        let crossref = spawn_loopback(move |_path| {
+            crossref_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            (200, CROSSREF_WORK_FIXTURE.to_string())
+        });
+        let semanticscholar = spawn_loopback(not_found);
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+
+        for identifier in ["W1111111111", "https://openalex.org/W2222222222"] {
+            let result = fetch_paper_graph_with_config(
+                &http,
+                &config,
+                identifier,
+                Direction::References,
+                &PaperGraphOptions { limit: 10 },
+            )
+            .await;
+            match result {
+                Err(AppError::FetchError(message)) => {
+                    assert!(
+                        message.contains("OpenAlex root lookup failed"),
+                        "identifier {identifier}: {message}"
+                    );
+                }
+                other => panic!("identifier {identifier}: expected FetchError, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            crossref_calls.load(Ordering::SeqCst),
+            0,
+            "Crossref must not be searched by an OpenAlex W-id title fallback"
+        );
+    }
+
+    async fn referenced_scenario_graph(referenced_count: usize, limit: usize) -> PaperGraph {
+        let referenced: Vec<String> = (0..referenced_count)
+            .map(|i| format!("https://openalex.org/W200000{i:04}"))
+            .collect();
+        let referenced_for_root = referenced.clone();
+        let referenced_for_refs = referenced.clone();
+        let openalex = spawn_loopback(move |path| {
+            if path.starts_with("/works/W9000000001?select=") {
+                let body = serde_json::json!({
+                    "id": "W9000000001",
+                    "display_name": "OpenAlex Root",
+                    "publication_year": 2021,
+                    "referenced_works": referenced_for_root
+                });
+                (200, body.to_string())
+            } else if path.starts_with("/works?filter=openalex_id:") {
+                let per_page = path
+                    .split("per-page=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(limit);
+                let count = per_page.min(referenced_for_refs.len());
+                let results: Vec<Value> = (0..count)
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": format!("https://openalex.org/W200000{i:04}"),
+                            "display_name": format!("Reference {i}"),
+                            "publication_year": 2020
+                        })
+                    })
+                    .collect();
+                (200, serde_json::json!({ "results": results }).to_string())
+            } else {
+                not_found(path)
+            }
+        });
+        let crossref = spawn_loopback(not_found);
+        let semanticscholar = spawn_loopback(not_found);
+        let config = paper_config(openalex, crossref, semanticscholar);
+        let http = test_http_fetcher();
+        fetch_paper_graph_with_config(
+            &http,
+            &config,
+            "W9000000001",
+            Direction::References,
+            &PaperGraphOptions { limit },
+        )
+        .await
+        .expect("references scenario succeeds")
+    }
+
+    #[tokio::test]
+    async fn test_fetch_references_truncated_when_referenced_exceeds_raw_returned() {
+        let graph = referenced_scenario_graph(20, 10).await;
+        assert_eq!(graph.references.len(), 10);
+        assert!(
+            graph.truncated,
+            "20 referenced works with limit 10 must be truncated"
+        );
+
+        let graph = referenced_scenario_graph(5, 10).await;
+        assert_eq!(graph.references.len(), 5);
+        assert!(
+            !graph.truncated,
+            "5 referenced works with limit 10 must not be truncated"
         );
     }
 }

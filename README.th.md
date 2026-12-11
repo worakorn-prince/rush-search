@@ -358,7 +358,7 @@ Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
 | `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Streams to a temporary `.part` file (renamed into place, never overwriting — collisions become `name-1.ext`, `name-2.ext`, …); `resume: true` continues an interrupted transfer from the `.part` file via HTTP Range. Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
 | `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. PDF text is decoded font-aware (`ToUnicode` first, then Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`); scanned PDFs are OCR'd (first 3 pages) when `pdftoppm` + `tesseract` are installed. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
-| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; Crossref answers as the root source when OpenAlex cannot resolve it (by DOI or title text), and Semantic Scholar fills a references/citations side that comes back empty. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
+| `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; Crossref answers as the root source when OpenAlex cannot resolve it (by DOI or title text; OpenAlex W-ids are not retried as Crossref title searches), and Semantic Scholar fills a references/citations side that comes back empty. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
 | `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Fetches a candidate pool of up to 3× `max_results` pages (at most 10), re-ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
 
 Tool argument notes:
@@ -386,7 +386,8 @@ Tool argument notes:
   arXiv, Crossref, OpenAlex, PubMed and Semantic Scholar tag theirs as
   `academic`; GitHub tags its results as `code`; and GDELT tags its results
   as `news`. Filtering on a category no engine produces (for example
-  `finance`) returns no results.
+  `finance`) fails immediately with an error that no search engines are
+  available for the requested categories.
 - `freshness` accepts `"วันนี้"`, `"สัปดาห์นี้"`, `"เดือนนี้"`, `"ทั้งหมด"`
   (anything else is treated as `"ทั้งหมด"` / all).
 - `format` accepts `"json"` or `"markdown"` (case-insensitive). Any other value

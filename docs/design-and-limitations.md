@@ -59,7 +59,31 @@ In pipeline terms:
   recorded as soon as each engine finishes rather than in spawn order; the
   rescue path uses the same bounded fan-out.
 - RRF fusion, near-duplicate removal, and category/domain/text/freshness
-  filtering. Deduplication merges results with identical normalised URLs
+  filtering. Domain filters match the result host exactly or as a true
+  subdomain (`host == pattern` or host ending in `.pattern`, after
+  lowercasing the host and trimming whitespace, a leading `.`/`*.`, and a
+  trailing dot from the pattern), so `github.com.evil.example` and
+  `notgithub.com` never pass an include filter for `github.com`. Freshness
+  is strict: for "วันนี้"/"สัปดาห์นี้"/"เดือนนี้" a result with no
+  publication date (`published=None`) does not pass, while "ทั้งหมด" and
+  unknown labels pass everything; when strict filtering empties the fused
+  list the relaxed rescue pass below can still return the raw results.
+  Category pushdown happens at engine selection: when
+  `filters.categories` is set and non-empty, only engines whose declared
+  categories intersect the requested set are queried (the rest are neither
+  called nor recorded in stats, including in the fallback rescue), and if
+  no registered engine matches, the search fails before fan-out with an
+  error naming the requested categories. The search cache key already
+  includes the categories, so hit/miss behaviour is unchanged. Freshness
+  pushdown is baked into the request URL only for engines with a standard,
+  confirmed date parameter in the form this codebase already uses:
+  OpenAlex (`filter=from_publication_date:<date>`), Crossref
+  (`filter=from-pub-date:<date>`), GitHub (`created:>=<date>` appended to
+  the query), and DuckDuckGo (`df=d`/`w`/`m`), where `<date>` is today
+  (UTC) minus 1/7/30 days for วันนี้/สัปดาห์นี้/เดือนนี้. All other engines
+  keep post-filtering only — no unverified date parameter is guessed for
+  them — so undated results from those engines still fail the strict
+  freshness labels locally (subject to the relaxed rescue). Deduplication merges results with identical normalised URLs
   unconditionally; title similarity may only merge results when the
   normalised host also matches (`www.` stripped), the titles are similar
   (Jaro-Winkler ≥ threshold), *and* the multisets of numeric title tokens
@@ -275,7 +299,12 @@ In pipeline terms:
 - **Paper graph fallback** (`src/paper_graph.rs`): OpenAlex is primary.
   When it cannot resolve the root work, Crossref answers instead (by DOI
   via `/works/<doi>`, or by title text), reported as `source: "crossref"`
-  with a warning. When a references/citations side comes back empty from
+  with a warning — except for OpenAlex W-id identifiers (bare or
+  `openalex.org` URL), which fail immediately on an OpenAlex root lookup
+  failure instead of being searched as a Crossref title, so a W-id can
+  never come back as a different paper. arXiv identifiers (bare or
+  `arxiv.org/abs` URL) map to the version-less DOI
+  `10.48550/arXiv.<id>`. When a references/citations side comes back empty from
   OpenAlex, Semantic Scholar fills it; sides that stay empty keep their
   original warnings. Fallback requests run under their own timeout so a
   hanging fallback source cannot stall the whole call.
@@ -422,6 +451,15 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   `.part` file is kept after a failure only when `resume: true` (and no
   final file exists); a failed transfer without resume deletes it, and the
   default always starts the `.part` file over.
+- **Freshness pushdown covers only four engines**: OpenAlex, Crossref,
+  GitHub, and DuckDuckGo receive the date filter in their request URL;
+  Bing, Mojeek, Wikipedia, arXiv, PubMed, Semantic Scholar, and GDELT keep
+  local post-filtering only because no standard date parameter was verified
+  for the request forms this codebase already uses. Combined with the
+  strict rule that undated results fail "วันนี้"/"สัปดาห์นี้"/"เดือนนี้",
+  engines that rarely return publication dates contribute fewer results
+  under a freshness filter (the relaxed rescue applies when strict
+  filtering would otherwise empty the set).
 - **Keyless engines are best-effort**: search engines may rate-limit, change
   markup, or return CAPTCHAs; failures are contained per engine by the circuit
   breaker and fallback rescue, but result quality can vary over time. OpenAlex

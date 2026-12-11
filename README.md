@@ -153,7 +153,7 @@ subcommand: `rush-search doctor` (exit code 1 only when a critical
 | `compare` | Fetch 2–10 URLs and compare size, Jaccard similarity, and shared/unique terms. |
 | `download` | SSRF-guarded download of a file into `RUSH_SEARCH_DOWNLOAD_DIR`, streamed to a `.part` file with size cap, no overwrites, and optional `resume: true` via HTTP Range. |
 | `read_doc` | Extract text from a PDF/DOCX via URL or a local file inside the sandbox dir; PDF text is decoded font-aware (`ToUnicode` first, then Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`); scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
-| `paper_graph` | Citation graph (references/citations) for a DOI/arXiv/OpenAlex ID or title text — OpenAlex primary, Crossref/Semantic Scholar fallbacks. |
+| `paper_graph` | Citation graph (references/citations) for a DOI/arXiv/OpenAlex ID or title text — OpenAlex primary, Crossref/Semantic Scholar fallbacks (OpenAlex W-ids are not retried as Crossref title searches). |
 | `ask` | Rank fetched candidate pages by query relevance, then summarize the top ones with citations, via the configured agent backend. |
 
 Argument details, defaults, and limits for every tool:
