@@ -5,11 +5,66 @@
 
 use crate::error::AppError;
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tracing::warn;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+static TEMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn parse_values(text: &str) -> Result<HashMap<String, String>, AppError> {
+    if text.trim().is_empty() {
+        Ok(HashMap::new())
+    } else {
+        serde_json::from_str::<HashMap<String, String>>(text).map_err(AppError::SerializeError)
+    }
+}
+
+struct DiskSnapshot {
+    values: HashMap<String, String>,
+    mtime: Option<SystemTime>,
+}
+
+fn read_disk_values(path: &Path) -> Result<Option<DiskSnapshot>, AppError> {
+    let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(DiskSnapshot {
+            values: parse_values(&text)?,
+            mtime,
+        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AppError::IoError(e)),
+    }
+}
+
+#[cfg(unix)]
+fn ensure_parent_dir(parent: &Path) -> Result<(), AppError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(AppError::IoError)
+}
+
+#[cfg(not(unix))]
+fn ensure_parent_dir(parent: &Path) -> Result<(), AppError> {
+    fs::create_dir_all(parent).map_err(AppError::IoError)
+}
+
+fn temp_path_for(dest: &Path) -> PathBuf {
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "keystore.json".to_string());
+    dest.with_file_name(format!(".{file_name}.tmp-{}-{counter}", std::process::id()))
+}
 
 /// Key → environment variable mapping.
 fn env_var_for_key(key: &str) -> Option<&'static str> {
@@ -54,18 +109,10 @@ impl Keystore {
     /// Load the keystore from `path` immediately. Returns an error if the file
     /// exists but contains invalid JSON.
     pub fn load(path: PathBuf) -> Result<Self, AppError> {
-        let values = if path.exists() {
-            let text = fs::read_to_string(&path).map_err(AppError::IoError)?;
-            if text.trim().is_empty() {
-                HashMap::new()
-            } else {
-                serde_json::from_str::<HashMap<String, String>>(&text)
-                    .map_err(AppError::SerializeError)?
-            }
-        } else {
-            HashMap::new()
+        let (values, mtime) = match read_disk_values(&path)? {
+            Some(snapshot) => (snapshot.values, snapshot.mtime),
+            None => (HashMap::new(), None),
         };
-        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         Ok(Self {
             inner: Arc::new(Mutex::new(KeystoreInner {
                 path,
@@ -98,12 +145,27 @@ impl Keystore {
 
     /// Set a key/value pair, merging into the current file contents and
     /// writing atomically (temp file + rename).
+    ///
+    /// Fail-closed on write: the file is re-read and parsed from disk before
+    /// merging (not just checked by mtime). If it exists but is unreadable or
+    /// is not a JSON object of strings, this returns `Err` immediately and
+    /// leaves the file byte-for-byte untouched. If it does not exist, merging
+    /// starts from the values currently held in memory.
     pub fn set(&self, key: &str, value: &str) -> Result<(), AppError> {
-        // Merge with current file values: reload if changed, then insert.
-        let _ = self.reload_if_changed();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let base = match read_disk_values(&inner.path)? {
+            Some(snapshot) => snapshot.values,
+            None => inner.values.clone(),
+        };
+        let previous_values = inner.values.clone();
+        let previous_mtime = inner.mtime;
+        inner.values = base;
         inner.values.insert(key.to_string(), value.to_string());
-        self.persist_locked(&mut inner)?;
+        if let Err(e) = self.persist_locked(&mut inner) {
+            inner.values = previous_values;
+            inner.mtime = previous_mtime;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -134,19 +196,13 @@ impl Keystore {
     }
 
     fn reload_locked(&self, inner: &mut KeystoreInner) -> Result<(), AppError> {
-        match fs::metadata(&inner.path).and_then(|m| m.modified()) {
-            Ok(mtime) => {
-                let text = fs::read_to_string(&inner.path).map_err(AppError::IoError)?;
-                let values: HashMap<String, String> = if text.trim().is_empty() {
-                    HashMap::new()
-                } else {
-                    serde_json::from_str(&text).map_err(AppError::SerializeError)?
-                };
-                inner.values = values;
-                inner.mtime = Some(mtime);
+        match read_disk_values(&inner.path)? {
+            Some(snapshot) => {
+                inner.values = snapshot.values;
+                inner.mtime = snapshot.mtime;
                 Ok(())
             }
-            Err(_) => {
+            None => {
                 // File deleted: keep previous values, just clear mtime.
                 inner.mtime = None;
                 Ok(())
@@ -157,18 +213,55 @@ impl Keystore {
     fn persist_locked(&self, inner: &mut KeystoreInner) -> Result<(), AppError> {
         if let Some(parent) = inner.path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(AppError::IoError)?;
+                ensure_parent_dir(parent)?;
             }
         }
         let text = serde_json::to_string_pretty(&inner.values).map_err(AppError::SerializeError)?;
-        let temp = inner.path.with_extension("tmp");
-        fs::write(&temp, text).map_err(AppError::IoError)?;
-        // Atomic replace: on Windows rename over an existing file fails, so
-        // remove the destination first.
-        if inner.path.exists() {
-            fs::remove_file(&inner.path).map_err(AppError::IoError)?;
+        let (mut temp_file, temp_path) = {
+            let mut created = None;
+            for _ in 0..16 {
+                let candidate = temp_path_for(&inner.path);
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                match options.open(&candidate) {
+                    Ok(file) => {
+                        created = Some((file, candidate));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(AppError::IoError(e)),
+                }
+            }
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(AppError::IoError(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "could not create a unique keystore temp file",
+                    )));
+                }
+            }
+        };
+        let write_result: Result<(), AppError> = (|| {
+            temp_file.write_all(text.as_bytes())?;
+            temp_file.sync_all()?;
+            #[cfg(unix)]
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
         }
-        fs::rename(&temp, &inner.path).map_err(AppError::IoError)?;
+        drop(temp_file);
+        // Rename directly over the destination (never removed first), so the
+        // destination is never missing and stays intact if the rename fails.
+        if let Err(e) = fs::rename(&temp_path, &inner.path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(AppError::IoError(e));
+        }
         inner.mtime = fs::metadata(&inner.path)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -320,5 +413,122 @@ mod tests {
         }
         assert_eq!(ks.get("agent_api_key"), Some("file-key".to_string()));
         drop(_env_guard);
+    }
+
+    fn sorted_entry_names(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_set_fails_and_preserves_file_corrupt_from_start() {
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", "{not valid json");
+        let original = fs::read(&path).unwrap();
+        let ks = Keystore::new(path.clone());
+        assert!(ks.set("b", "2").is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(ks.get("b"), None);
+        assert_eq!(sorted_entry_names(&dir), vec!["keystore.json".to_string()]);
+    }
+
+    #[test]
+    fn test_set_fails_and_preserves_file_corrupted_after_load() {
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", r#"{"a":"1"}"#);
+        let ks = Keystore::new(path.clone());
+        assert_eq!(ks.get("a"), Some("1".to_string()));
+        fs::write(&path, "{corrupted externally").unwrap();
+        let corrupted = fs::read(&path).unwrap();
+        assert!(ks.set("b", "2").is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupted);
+        assert_eq!(ks.get("a"), Some("1".to_string()));
+        assert_eq!(ks.get("b"), None);
+        assert_eq!(sorted_entry_names(&dir), vec!["keystore.json".to_string()]);
+    }
+
+    #[test]
+    fn test_set_fails_when_file_is_not_object_of_strings() {
+        for content in [r#"["a"]"#, r#"{"a":123}"#, r#""just a string""#] {
+            let dir = TempDir::new().unwrap();
+            let path = write_keystore(&dir, "keystore.json", content);
+            let original = fs::read(&path).unwrap();
+            let ks = Keystore::new(path.clone());
+            assert!(ks.set("b", "2").is_err(), "set must fail for {content}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn test_set_creates_missing_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keystore.json");
+        let ks = Keystore::new(path.clone());
+        ks.set("a", "1").unwrap();
+        ks.set("b", "2").unwrap();
+        let on_disk = Keystore::load(path).unwrap();
+        assert_eq!(on_disk.get("a"), Some("1".to_string()));
+        assert_eq!(on_disk.get("b"), Some("2".to_string()));
+        assert_eq!(sorted_entry_names(&dir), vec!["keystore.json".to_string()]);
+    }
+
+    #[test]
+    fn test_set_merges_existing_file_twice() {
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", r#"{"a":"1"}"#);
+        let ks = Keystore::new(path.clone());
+        ks.set("b", "2").unwrap();
+        ks.set("c", "3").unwrap();
+        assert_eq!(ks.get("a"), Some("1".to_string()));
+        assert_eq!(ks.get("b"), Some("2".to_string()));
+        let on_disk = Keystore::load(path).unwrap();
+        assert_eq!(on_disk.get("a"), Some("1".to_string()));
+        assert_eq!(on_disk.get("b"), Some("2".to_string()));
+        assert_eq!(on_disk.get("c"), Some("3".to_string()));
+        assert_eq!(sorted_entry_names(&dir), vec!["keystore.json".to_string()]);
+    }
+
+    #[test]
+    fn test_persist_failure_when_parent_is_file_leaves_no_temp() {
+        let dir = TempDir::new().unwrap();
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "keep-me").unwrap();
+        let path = blocker.join("keystore.json");
+        let ks = Keystore::new(path);
+        assert!(ks.set("b", "2").is_err());
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep-me");
+        assert_eq!(sorted_entry_names(&dir), vec!["blocker".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_set_replaces_0644_file_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = write_keystore(&dir, "keystore.json", r#"{"a":"1"}"#);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let ks = Keystore::new(path.clone());
+        ks.set("b", "2").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_set_creates_parent_dir_0700_and_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("new-parent");
+        let path = parent.join("keystore.json");
+        let ks = Keystore::new(path.clone());
+        ks.set("a", "1").unwrap();
+        let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

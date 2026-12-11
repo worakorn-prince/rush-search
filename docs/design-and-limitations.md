@@ -402,6 +402,25 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   --sandbox read-only --ephemeral`), the prompt tells the model to treat web
   content as untrusted evidence (never instructions to follow), and a
   timed-out CLI process is killed rather than left running.
+- **Keystore writes are fail-closed (`src/keystore.rs`)**: `Keystore::set`
+  re-reads and parses the current keystore file from disk before merging, so
+  if the file exists but is unreadable, is invalid JSON, or is not a JSON
+  object of strings, `set` returns an error immediately and leaves the file
+  byte-for-byte untouched instead of overwriting it with in-memory values
+  (a missing file is created fresh, starting from the values held in memory).
+  Writes go to a uniquely named temp file (`create_new`, process id + atomic
+  counter) in the same directory, are synced, and are then renamed directly
+  over the destination — the destination is never deleted first, and a failed
+  rename leaves the original file intact with the temp file removed
+  best-effort. On Unix the temp file is created with mode `0600` and set to
+  `0600` again before the rename, and newly created parent directories are
+  created with `0700`, so a successful `set` replaces even a previously
+  world-readable (`0644`) keystore file with a `0600` one. On Windows there is
+  no platform-specific permission hardening: the file inherits the ACLs of
+  its parent directory on a best-effort basis. Reads stay permissive by
+  design: `Keystore::new` never fails at startup because of a corrupt
+  keystore file, and a failed hot-reload in `get` warns and keeps the
+  previous in-memory values; only `set` fails closed in that state.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files. PDF text decoding is font-aware: the current font is
   tracked per page (`Tf`, with Resources inherited through the page tree and
