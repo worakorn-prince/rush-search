@@ -112,6 +112,68 @@ fn is_authorized(headers: &[(String, String)], expected: &str) -> bool {
     authorized
 }
 
+/// First `Host` header value, if any (header names are case-insensitive).
+fn host_header(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+}
+
+/// True when a `Host` header value names a loopback destination:
+/// `localhost` (any case, optional port), an IPv4 address in 127.0.0.0/8
+/// (optional port), or `[::1]` (optional port). Empty or malformed values
+/// are not loopback.
+fn is_loopback_host(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return rest[..end]
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+    let (host_part, port_ok) = match value.split_once(':') {
+        Some((host, port)) => (
+            host,
+            !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
+        ),
+        None => (value, true),
+    };
+    if !port_ok {
+        return false;
+    }
+    let host = host_part.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Response for a non-loopback `Host` on the tokenless admin page.
+fn forbidden_host_response() -> HttpResponse {
+    HttpResponse {
+        status: 403,
+        content_type: "application/json",
+        body: "{\"error\":\"forbidden_host\"}".to_string(),
+    }
+}
+
 /// Per-engine stats for display: the configured default engines first (with
 /// zero counters when nothing was recorded yet), then any other recorded
 /// engines in name order.
@@ -414,6 +476,21 @@ pub fn handle_request_with_headers(
     state: &AdminState,
     headers: &[(String, String)],
 ) -> HttpResponse {
+    // Without a configured token, a present Host header must name a
+    // loopback destination — checked before routing, so it covers every
+    // route including /healthz (DNS-rebinding style requests carrying a
+    // foreign Host are refused). With a token configured the token alone
+    // decides, exactly as before. Callers that pass no headers at all
+    // (the direct `handle_request` path) carry no Host to check and keep
+    // the original behaviour; the real connection layer additionally
+    // rejects requests whose Host header is missing entirely.
+    if required_admin_token(&state.config).is_none() {
+        if let Some(host) = host_header(headers) {
+            if !is_loopback_host(host) {
+                return forbidden_host_response();
+            }
+        }
+    }
     if let Some(expected) = required_admin_token(&state.config) {
         let exempt_healthz = method == "GET" && path == "/healthz";
         if !exempt_healthz && !is_authorized(headers, expected) {
@@ -682,6 +759,20 @@ async fn handle_connection(
         }
         if let Some((name, value)) = line.split_once(':') {
             headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+
+    // Connection-layer Host policy: on the tokenless admin page a real
+    // HTTP request must carry a loopback Host header. A missing Host is
+    // rejected here (before routing, /healthz included); with a token
+    // configured the token check in routing decides instead.
+    if required_admin_token(config).is_none() {
+        let host_ok = host_header(&headers).is_some_and(is_loopback_host);
+        if !host_ok {
+            let resp = forbidden_host_response();
+            let _ = stream.write_all(http_response(&resp).as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return Ok(());
         }
     }
 
@@ -992,6 +1083,124 @@ mod tests {
             handle_request_with_headers("GET", "/healthz", &state, &bearer_headers("wrong-token"));
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, "ok");
+    }
+
+    fn host_headers(value: &str) -> Vec<(String, String)> {
+        vec![("Host".to_string(), value.to_string())]
+    }
+
+    #[test]
+    fn test_tokenless_nonloopback_host_forbidden_everywhere() {
+        let state = test_state();
+        for path in ["/", "/healthz", "/api/status", "/api/config"] {
+            let resp =
+                handle_request_with_headers("GET", path, &state, &host_headers("evil.example"));
+            assert_eq!(resp.status, 403, "path {path} with foreign Host");
+            assert_eq!(resp.body, "{\"error\":\"forbidden_host\"}");
+        }
+        // Empty Host value and non-loopback IPs are refused too.
+        for bad in ["", "192.168.1.10", "example.com:7878", "[2001:db8::1]"] {
+            let resp = handle_request_with_headers("GET", "/healthz", &state, &host_headers(bad));
+            assert_eq!(resp.status, 403, "Host {bad:?}");
+        }
+        // The direct header-less entry point carries no Host to check and
+        // keeps its original routing behaviour by design.
+        let resp = handle_request("GET", "/healthz", &state);
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn test_tokenless_loopback_hosts_pass() {
+        let state = test_state();
+        for good in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:7878",
+            "LocalHost:7878",
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.0.0.1:7878",
+            "[::1]",
+            "[::1]:7878",
+        ] {
+            let resp = handle_request_with_headers("GET", "/healthz", &state, &host_headers(good));
+            assert_eq!(resp.status, 200, "Host {good:?} must pass");
+            assert_eq!(resp.body, "ok");
+        }
+    }
+
+    #[test]
+    fn test_token_mode_ignores_host() {
+        let state = test_state_with_token(Some(TEST_TOKEN));
+        let mut headers = host_headers("evil.example");
+        headers.extend(bearer_headers(TEST_TOKEN));
+        let resp = handle_request_with_headers("GET", "/api/status", &state, &headers);
+        assert_eq!(
+            resp.status, 200,
+            "valid token decides, Host is not enforced"
+        );
+
+        let resp = handle_request_with_headers(
+            "GET",
+            "/api/status",
+            &state,
+            &host_headers("evil.example"),
+        );
+        assert_eq!(
+            resp.status, 401,
+            "bad/missing token still decides in token mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_host_policy_over_tcp() {
+        // Tokenless: missing Host and foreign Host are both connection-
+        // layer 403s, loopback Host passes.
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.cache.cache_dir = temp.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cfg).unwrap());
+        let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (addr, _handle) = start_admin(cfg, cache, bind).await.unwrap();
+
+        let no_host = tcp_request(addr, "GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+        assert!(no_host.contains("HTTP/1.1 403"), "resp: {no_host}");
+
+        let evil = tcp_request(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(evil.contains("HTTP/1.1 403"), "resp: {evil}");
+
+        let loopback = tcp_request(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost:7878\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(loopback.contains("HTTP/1.1 200"), "resp: {loopback}");
+
+        // With a token, a request without any Host header is governed by
+        // the token alone (original behaviour).
+        let temp2 = tempfile::TempDir::new().unwrap();
+        let mut cfg2 = AppConfig::default();
+        cfg2.cache.cache_dir = temp2.path().to_path_buf();
+        cfg2.admin.token = Some(TEST_TOKEN.to_string());
+        let cache2 = Arc::new(Cache::new(&cfg2).unwrap());
+        let (addr2, _handle2) = start_admin(cfg2, cache2, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let token_no_host = tcp_request(
+            addr2,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            token_no_host.contains("HTTP/1.1 200"),
+            "resp: {token_no_host}"
+        );
     }
 
     #[test]

@@ -91,13 +91,16 @@ impl AppServer {
         // One long-lived aggregator for the whole server lifetime: its
         // circuit breakers and rate limiter persist across requests.
         // Per-request choices are passed via `search_with_options`.
-        let aggregator = Arc::new(Aggregator::new_with_engine_stats(
-            Arc::clone(&engine_registry),
-            Arc::new(TokenBucket::from_config(&config)),
-            &config.health,
-            AggregatorOptions::default(),
-            Arc::clone(&engine_stats),
-        ));
+        let aggregator = Arc::new(
+            Aggregator::new_with_engine_stats(
+                Arc::clone(&engine_registry),
+                Arc::new(TokenBucket::from_config(&config)),
+                &config.health,
+                AggregatorOptions::default(),
+                Arc::clone(&engine_stats),
+            )
+            .with_search_cache(Arc::clone(&cache)),
+        );
 
         Ok(Self {
             tool_router: Self::tool_router(),

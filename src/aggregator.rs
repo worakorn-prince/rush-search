@@ -3,12 +3,13 @@
 
 #![allow(unused_imports)]
 
+use crate::cache::Cache;
 use crate::categories::{SearchFilters, matches_filters};
 use crate::config::HealthConfig;
 use crate::dedup::{is_near_duplicate, normalize_for_dedup, title_similarity};
 use crate::engines::{Engine, EngineRegistry, SearchResult};
 use crate::error::AppError;
-use crate::health::{CircuitBreaker, CircuitState};
+use crate::health::{CircuitBreaker, CircuitState, ProbeGuard};
 use crate::ratelimit::TokenBucket;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
@@ -173,6 +174,10 @@ pub struct Aggregator {
     rate_limiter: Arc<TokenBucket>,
     options: AggregatorOptions,
     engine_stats: Arc<EngineStats>,
+    /// Optional search-result cache, wired in by the server so repeated
+    /// identical searches skip the fan-out entirely. `None` (the default
+    /// for tests and direct construction) keeps the uncached behaviour.
+    search_cache: Option<Arc<Cache>>,
 }
 
 impl Aggregator {
@@ -203,6 +208,7 @@ impl Aggregator {
             rate_limiter,
             options,
             engine_stats: Arc::new(EngineStats::new()),
+            search_cache: None,
         }
     }
 
@@ -223,6 +229,14 @@ impl Aggregator {
     /// Shared per-engine statistics recorded by this aggregator.
     pub fn engine_stats(&self) -> Arc<EngineStats> {
         Arc::clone(&self.engine_stats)
+    }
+
+    /// Attach a search-result cache (builder style, so every existing
+    /// constructor keeps its signature and uncached behaviour). The server
+    /// wires the same `Cache` it uses for pages into its aggregator.
+    pub fn with_search_cache(mut self, cache: Arc<Cache>) -> Self {
+        self.search_cache = Some(cache);
+        self
     }
 
     /// The circuit breaker for `engine`, if one was registered.
@@ -270,6 +284,62 @@ impl Aggregator {
         self.search_with_options(query, &self.options).await
     }
 
+    /// Deterministic key material for the search cache: every input that
+    /// can change the result set — query, `max_results`, `rrf_k`,
+    /// `dedup_threshold` (by exact bits, so 0.85 and a near-equal float can
+    /// never collide), the whole filter set, freshness, decoy detection,
+    /// and both rescue settings.
+    ///
+    /// `concurrency_limit` is deliberately excluded: it only bounds how
+    /// many engine tasks run in parallel. Every engine is still queried
+    /// with the same arguments and outcomes are reassembled in spawn
+    /// order, so it cannot change the fused content.
+    ///
+    /// The material is passed as the `filters_hash` half of the cache's
+    /// existing `hash_query(query, material)`, keeping one hashing path.
+    fn search_cache_material(query: &str, options: &AggregatorOptions) -> String {
+        let freshness_label = match options.freshness {
+            None => "none",
+            Some(Freshness::All) => "all",
+            Some(Freshness::Today) => "today",
+            Some(Freshness::ThisWeek) => "this_week",
+            Some(Freshness::ThisMonth) => "this_month",
+        };
+        let filters_material = match &options.filters {
+            None => "filters:none".to_string(),
+            Some(filters) => {
+                let mut categories: Vec<String> = filters
+                    .categories
+                    .as_ref()
+                    .map(|categories| categories.iter().map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                categories.sort();
+                let mut include_domains = filters.include_domains.clone().unwrap_or_default();
+                include_domains.sort();
+                let mut exclude_domains = filters.exclude_domains.clone().unwrap_or_default();
+                exclude_domains.sort();
+                format!(
+                    "categories=[{}]|include_domains=[{}]|exclude_domains=[{}]|include_text={:?}|exclude_text={:?}|freshness={:?}",
+                    categories.join(","),
+                    include_domains.join(","),
+                    exclude_domains.join(","),
+                    filters.include_text,
+                    filters.exclude_text,
+                    filters.freshness,
+                )
+            }
+        };
+        format!(
+            "q={query}|max_results={}|rrf_k={}|dedup_bits={:016x}|{filters_material}|freshness={freshness_label}|decoy={}|rescue={}|rescue_max_engines={}",
+            options.max_results,
+            options.rrf_k,
+            options.dedup_threshold.to_bits(),
+            u8::from(options.enable_decoy_detection),
+            u8::from(options.rescue_enabled),
+            options.rescue_max_engines,
+        )
+    }
+
     /// Main search entry point with per-request options:
     /// fan-out → RRF → dedup → filters → decoy → rescue.
     ///
@@ -289,22 +359,48 @@ impl Aggregator {
         query: &str,
         options: &AggregatorOptions,
     ) -> Result<Vec<SearchResult>, AppError> {
+        // 0. Search cache lookup, before any circuit-breaker decision or
+        //    fan-out: a hit returns immediately without calling engines and
+        //    without recording stats/CB activity for this round. A cache
+        //    error (e.g. a corrupt stored row) degrades to a miss.
+        let cache_material = self
+            .search_cache
+            .as_ref()
+            .map(|_| Self::search_cache_material(query, options));
+        if let (Some(cache), Some(material)) = (&self.search_cache, &cache_material) {
+            match cache.get_search_async(query, material).await {
+                Ok(Some(cached)) => return Ok(cached),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "search cache lookup failed; treating as miss");
+                }
+            }
+        }
+
         // 1. Fan-out to all available engines (respecting circuit breakers).
-        //    Purely async: each `can_attempt` is awaited in turn — no
-        //    blocking executor inside the async runtime.
-        let mut engines_to_query: Vec<Arc<dyn Engine>> = Vec::new();
+        //    Purely async: each guard decision is awaited in turn — no
+        //    blocking executor inside the async runtime. The guard travels
+        //    with the engine's job so a cancelled probe releases its slot.
+        let mut engines_to_query: Vec<(Arc<dyn Engine>, Option<ProbeGuard>)> = Vec::new();
         let mut skipped_names: Vec<String> = Vec::new();
         for engine in self.registry.iter() {
-            let allowed = match self.circuit_breakers.get(engine.name()) {
-                Some(breaker) => breaker.can_attempt().await,
-                None => true,
+            let (allowed, guard) = match self.circuit_breakers.get(engine.name()) {
+                Some(breaker) => match breaker.can_attempt_with_guard().await {
+                    Some(guard) => (true, Some(guard)),
+                    None => (false, None),
+                },
+                None => (true, None),
             };
             if allowed {
-                engines_to_query.push(Arc::clone(engine));
+                engines_to_query.push((Arc::clone(engine), guard));
             } else {
                 skipped_names.push(engine.name().to_string());
             }
         }
+        let primary_names: Vec<String> = engines_to_query
+            .iter()
+            .map(|(engine, _)| engine.name().to_string())
+            .collect();
 
         if engines_to_query.is_empty() {
             let message = if skipped_names.is_empty() {
@@ -322,7 +418,7 @@ impl Aggregator {
         }
 
         let outcome = self
-            .fan_out_and_collect(query, &engines_to_query, options)
+            .fan_out_and_collect(query, engines_to_query, options)
             .await?;
 
         // Every attempted engine failed: surface a named error instead of
@@ -340,9 +436,11 @@ impl Aggregator {
             });
         }
 
-        // 2. Apply RRF fusion
-        let primary_results = outcome.results;
-        let mut fused = Self::apply_rrf(primary_results, options.rrf_k);
+        // 2. Apply RRF fusion. The raw per-engine results are cloned first
+        //    so the relaxed rescue pass (step 7) can re-run the pipeline on
+        //    the same raw set without calling any engine again.
+        let raw_results = outcome.results;
+        let mut fused = Self::apply_rrf(raw_results.clone(), options.rrf_k);
 
         // 3. Deduplicate
         fused = Self::deduplicate(fused, options.dedup_threshold);
@@ -365,22 +463,51 @@ impl Aggregator {
         // 6. Truncate to max_results
         fused.truncate(options.max_results);
 
-        // 7. Rescue if empty
+        // 7. Rescue if empty, in two stages:
+        //    a. Relaxed pass: when engines returned raw results but the
+        //       filters/freshness above emptied the fused list, re-run the
+        //       pipeline on the same raw results with no filters and no
+        //       freshness override (dedup/RRF/decoy/truncate unchanged).
+        //       No engine is called again. Raw-empty results skip this
+        //       stage entirely and go straight to the fallback rescue.
+        //    b. Fallback engines not used in the primary fan-out (the
+        //       historical rescue), only when the relaxed pass is still
+        //       empty. With `rescue_enabled` off neither stage runs.
         if fused.is_empty() && options.rescue_enabled {
-            let rescue_results = self
-                .rescue_if_empty(query, &engines_to_query, options)
-                .await?;
-            if !rescue_results.is_empty() {
-                // Merge rescue results and re-apply dedup/filters
-                fused.extend(rescue_results);
-                fused = Self::deduplicate(fused, options.dedup_threshold);
-                if let Some(filters) = &options.filters {
-                    fused = Self::apply_filters(fused, filters);
+            if !raw_results.is_empty() {
+                let mut relaxed = Self::apply_rrf(raw_results, options.rrf_k);
+                relaxed = Self::deduplicate(relaxed, options.dedup_threshold);
+                if options.enable_decoy_detection {
+                    relaxed = Self::detect_decoy(relaxed, query);
                 }
-                if let Some(freshness) = options.freshness {
-                    fused = Self::apply_freshness(fused, freshness);
+                relaxed.truncate(options.max_results);
+                fused = relaxed;
+            }
+            if fused.is_empty() {
+                let rescue_results = self.rescue_if_empty(query, &primary_names, options).await?;
+                if !rescue_results.is_empty() {
+                    // Merge rescue results and re-apply dedup/filters
+                    fused.extend(rescue_results);
+                    fused = Self::deduplicate(fused, options.dedup_threshold);
+                    if let Some(filters) = &options.filters {
+                        fused = Self::apply_filters(fused, filters);
+                    }
+                    if let Some(freshness) = options.freshness {
+                        fused = Self::apply_freshness(fused, freshness);
+                    }
+                    fused.truncate(options.max_results);
                 }
-                fused.truncate(options.max_results);
+            }
+        }
+
+        // Store only this final Ok outcome (post pipeline + rescue). The
+        // all-engines-failed and no-engines-available errors return above
+        // and never reach the cache. An empty Ok is a real answer from
+        // successful engines, so it is cached like any other result. A
+        // store failure must not fail the search either.
+        if let (Some(cache), Some(material)) = (&self.search_cache, &cache_material) {
+            if let Err(error) = cache.put_search_async(query, material, &fused).await {
+                tracing::warn!(error = %error, "search cache store failed; continuing without caching");
             }
         }
 
@@ -397,7 +524,7 @@ impl Aggregator {
     async fn fan_out_and_collect(
         &self,
         query: &str,
-        engines: &[Arc<dyn Engine>],
+        engines: Vec<(Arc<dyn Engine>, Option<ProbeGuard>)>,
         options: &AggregatorOptions,
     ) -> Result<FanOutOutcome, AppError> {
         let filters = options.filters.as_ref();
@@ -406,16 +533,16 @@ impl Aggregator {
         let semaphore = Arc::new(Semaphore::new(concurrency_limit));
 
         let mut futures: FuturesUnordered<_> = FuturesUnordered::new();
-        for (index, engine) in engines.iter().enumerate() {
-            let engine = Arc::clone(engine);
+        for (index, (engine, guard)) in engines.into_iter().enumerate() {
             let query = query.to_string();
             let filters = filters.cloned();
-            let cb = self.circuit_breakers.get(engine.name()).cloned();
-            let fallback_cb = cb.clone();
             let fallback_name = engine.name().to_string();
             let semaphore = Arc::clone(&semaphore);
             let rate_limiter = Arc::clone(&self.rate_limiter);
 
+            // The probe guard moves into the engine task and comes back
+            // with its outcome, so the slot stays held for the whole call
+            // and is released by recording (or by dropping if cancelled).
             let handle = tokio::spawn(async move {
                 let name = engine.name().to_string();
                 rate_limiter.acquire(&name).await;
@@ -429,12 +556,12 @@ impl Aggregator {
                                 engine: name,
                                 message: format!("concurrency semaphore closed: {e}"),
                             }),
-                            cb,
+                            guard,
                         );
                     }
                 };
                 let result = engine.search(&query, max_results, filters.as_ref()).await;
-                (index, name, result, cb)
+                (index, name, result, guard)
             });
 
             futures.push(async move {
@@ -447,7 +574,9 @@ impl Aggregator {
                             engine: fallback_name,
                             message: "engine task failed".to_string(),
                         }),
-                        fallback_cb,
+                        // A panicked task dropped its guard on the way out,
+                        // which already released any claimed probe slot.
+                        None,
                     ),
                 }
             });
@@ -456,13 +585,13 @@ impl Aggregator {
         let mut ok_results: Vec<(usize, String, Vec<SearchResult>)> = Vec::new();
         let mut failures: Vec<(usize, String)> = Vec::new();
         let mut succeeded: usize = 0;
-        while let Some((index, name, result, cb)) = futures.next().await {
+        while let Some((index, name, result, guard)) = futures.next().await {
             match result {
                 Ok(results) => {
                     succeeded += 1;
                     self.engine_stats.record_success(&name);
-                    if let Some(cb) = cb {
-                        cb.record_success().await;
+                    if let Some(guard) = guard {
+                        guard.record_success().await;
                     }
                     if !results.is_empty() {
                         ok_results.push((index, name, results));
@@ -470,8 +599,8 @@ impl Aggregator {
                 }
                 Err(error) => {
                     self.engine_stats.record_failure(&name, &error.to_string());
-                    if let Some(cb) = cb {
-                        cb.record_failure().await;
+                    if let Some(guard) = guard {
+                        let _ = guard.record_failure().await;
                     }
                     failures.push((index, name));
                 }
@@ -674,28 +803,32 @@ impl Aggregator {
     async fn rescue_if_empty(
         &self,
         query: &str,
-        primary_engines: &[Arc<dyn Engine>],
+        primary_names: &[String],
         options: &AggregatorOptions,
     ) -> Result<Vec<SearchResult>, AppError> {
-        let primary_names: std::collections::HashSet<&str> =
-            primary_engines.iter().map(|e| e.name()).collect();
+        let primary: std::collections::HashSet<&str> =
+            primary_names.iter().map(String::as_str).collect();
 
         // Find fallback engines (engines in registry but not in primary),
-        // awaiting each circuit-breaker decision in turn (purely async).
-        let mut fallback_engines: Vec<Arc<dyn Engine>> = Vec::new();
+        // awaiting each circuit-breaker guard decision in turn (purely
+        // async); each guard then travels with its engine's job.
+        let mut fallback_engines: Vec<(Arc<dyn Engine>, Option<ProbeGuard>)> = Vec::new();
         for engine in self.registry.iter() {
             if fallback_engines.len() >= options.rescue_max_engines {
                 break;
             }
-            if primary_names.contains(engine.name()) {
+            if primary.contains(engine.name()) {
                 continue;
             }
-            let allowed = match self.circuit_breakers.get(engine.name()) {
-                Some(breaker) => breaker.can_attempt().await,
-                None => true,
+            let (allowed, guard) = match self.circuit_breakers.get(engine.name()) {
+                Some(breaker) => match breaker.can_attempt_with_guard().await {
+                    Some(guard) => (true, Some(guard)),
+                    None => (false, None),
+                },
+                None => (true, None),
             };
             if allowed {
-                fallback_engines.push(Arc::clone(engine));
+                fallback_engines.push((Arc::clone(engine), guard));
             }
         }
 
@@ -704,7 +837,7 @@ impl Aggregator {
         }
 
         let outcome = self
-            .fan_out_and_collect(query, &fallback_engines, options)
+            .fan_out_and_collect(query, fallback_engines, options)
             .await?;
 
         // Flatten and return. Rescue keeps its historical semantics:
@@ -739,6 +872,7 @@ mod tests {
         delay: Duration,
         active: Option<Arc<AtomicUsize>>,
         max_active: Option<Arc<AtomicUsize>>,
+        calls: Option<Arc<AtomicUsize>>,
     }
 
     impl FakeEngine {
@@ -751,7 +885,13 @@ mod tests {
                 delay: Duration::ZERO,
                 active: None,
                 max_active: None,
+                calls: None,
             }
+        }
+
+        fn with_call_counter(mut self, calls: Arc<AtomicUsize>) -> Self {
+            self.calls = Some(calls);
+            self
         }
 
         fn with_delay(mut self, delay: Duration) -> Self {
@@ -784,6 +924,7 @@ mod tests {
                 delay: Duration::ZERO,
                 active: None,
                 max_active: None,
+                calls: None,
             }
         }
     }
@@ -821,6 +962,9 @@ mod tests {
             _filters: Option<&'a SearchFilters>,
         ) -> futures::future::BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
             Box::pin(async move {
+                if let Some(calls) = &self.calls {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
                 if let Some(active) = &self.active {
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(max_active) = &self.max_active {
@@ -1779,5 +1923,361 @@ mod tests {
             1,
             "bad must not be queried again while its circuit is open"
         );
+    }
+
+    fn test_search_cache(ttl_seconds: u64) -> (Arc<Cache>, tempfile::TempDir) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.cache.cache_dir = temp.path().to_path_buf();
+        config.cache.cache_ttl_seconds = ttl_seconds;
+        (Arc::new(Cache::new(&config).unwrap()), temp)
+    }
+
+    fn counting_setup(
+        calls: Arc<AtomicUsize>,
+        cache: Option<Arc<Cache>>,
+    ) -> (Aggregator, Arc<EngineStats>) {
+        let registry = make_registry_with_engines(vec![Arc::new(
+            FakeEngine::new("counted", 2).with_call_counter(calls),
+        )]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+        let agg = match cache {
+            Some(cache) => agg.with_search_cache(cache),
+            None => agg,
+        };
+        (agg, stats)
+    }
+
+    #[tokio::test]
+    async fn test_search_cache_hit_skips_engine_stats_and_ignores_concurrency() {
+        let (cache, _temp) = test_search_cache(3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agg, stats) = counting_setup(Arc::clone(&calls), Some(cache));
+
+        let first = agg
+            .search_with_options("cache hit query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Identical second search: cache hit, engine not called again, no
+        // new stats recorded for the round.
+        let second = agg
+            .search_with_options("cache hit query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "hit must not call the engine"
+        );
+        assert_eq!(stats.get("counted").expect("recorded").successes, 1);
+
+        // concurrency_limit is not key material (scheduling only), so a
+        // different limit still hits.
+        let other_concurrency = AggregatorOptions {
+            concurrency_limit: 1,
+            ..Default::default()
+        };
+        let third = agg
+            .search_with_options("cache hit query", &other_concurrency)
+            .await
+            .unwrap();
+        assert_eq!(third.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "changing only concurrency_limit must still hit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_cache_miss_on_max_results_and_filters() {
+        let (cache, _temp) = test_search_cache(3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agg, _stats) = counting_setup(Arc::clone(&calls), Some(cache));
+
+        agg.search_with_options("miss query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let fewer = AggregatorOptions {
+            max_results: 1,
+            ..Default::default()
+        };
+        let one = agg.search_with_options("miss query", &fewer).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "different max_results must miss"
+        );
+
+        let news_filter = AggregatorOptions {
+            filters: Some(SearchFilters {
+                categories: Some(vec![SearchCategory::News]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        agg.search_with_options("miss query", &news_filter)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "different filters must miss"
+        );
+
+        // The original key still hits afterwards.
+        agg.search_with_options("miss query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_search_cache_expired_entry_misses() {
+        // TTL 0: stored rows expire immediately (expires_at == now is not > now).
+        let (cache, _temp) = test_search_cache(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agg, _stats) = counting_setup(Arc::clone(&calls), Some(cache));
+
+        agg.search_with_options("expired query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        agg.search_with_options("expired query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "expired cache entry must be a miss"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_cache_corrupt_row_is_miss_not_failure() {
+        let (cache, temp) = test_search_cache(3600);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agg, _stats) = counting_setup(Arc::clone(&calls), Some(cache));
+
+        agg.search_with_options("corrupt query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Corrupt the stored JSON directly; the next lookup errors inside
+        // the cache and must degrade to a normal engine search.
+        let db_path = temp.path().join("cache.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE search_cache SET results_json = 'not json'", [])
+            .unwrap();
+        drop(conn);
+
+        let results = agg
+            .search_with_options("corrupt query", &AggregatorOptions::default())
+            .await
+            .expect("corrupt cache row must not fail the search");
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "corrupt row counts as a miss"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_without_cache_and_all_failed_not_cached() {
+        // No cache attached: behaviour is the historical uncached path.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (agg, _stats) = counting_setup(Arc::clone(&calls), None);
+        agg.search_with_options("plain query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        agg.search_with_options("plain query", &AggregatorOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // All-engines-failed errors must never be stored: with a cache
+        // attached, the second identical search calls the engine again
+        // instead of replaying the error.
+        let (cache, _temp) = test_search_cache(3600);
+        let fail_calls = Arc::new(AtomicUsize::new(0));
+        let registry = make_registry_with_engines(vec![Arc::new(
+            FakeEngine::failing("bad").with_call_counter(Arc::clone(&fail_calls)),
+        )]);
+        let agg = Aggregator::new(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+        )
+        .with_search_cache(cache);
+        assert!(
+            agg.search_with_options("doomed query", &AggregatorOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            agg.search_with_options("doomed query", &AggregatorOptions::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fail_calls.load(Ordering::SeqCst),
+            2,
+            "errors must not be cached"
+        );
+    }
+
+    fn web_results(engine: &str, count: usize) -> Vec<SearchResult> {
+        (0..count)
+            .map(|i| {
+                make_result(
+                    engine,
+                    i,
+                    &format!("Distinctive {engine} topic number {i}"),
+                    &format!("https://fake.test/{engine}/relaxed-{i}"),
+                    "A sufficiently long and distinctive snippet for this result",
+                )
+            })
+            .collect()
+    }
+
+    async fn relaxed_setup(
+        primary_calls: Arc<AtomicUsize>,
+        fallback_calls: Arc<AtomicUsize>,
+    ) -> Aggregator {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(
+                FakeEngine::new("primary", 0)
+                    .with_results(web_results("primary", 2))
+                    .with_call_counter(primary_calls),
+            ),
+            Arc::new(
+                FakeEngine::new("fallback", 0)
+                    .with_results(web_results("fallback", 1))
+                    .with_call_counter(fallback_calls),
+            ),
+        ]);
+        let mut agg = Aggregator::new(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+        );
+        // Keep the fallback out of the primary fan-out (open circuit) so
+        // only the rescue stages can reach it.
+        if let Some(cb) = agg.circuit_breakers.get_mut("fallback") {
+            for _ in 0..3 {
+                cb.record_failure().await;
+            }
+        }
+        agg
+    }
+
+    fn news_only_options(rescue_enabled: bool) -> AggregatorOptions {
+        AggregatorOptions {
+            filters: Some(SearchFilters {
+                categories: Some(vec![SearchCategory::News]),
+                ..Default::default()
+            }),
+            rescue_enabled,
+            rescue_max_engines: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_relaxed_rescue_returns_raw_results_without_new_engine_calls() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let agg = relaxed_setup(Arc::clone(&primary_calls), Arc::clone(&fallback_calls)).await;
+
+        // Engines return Web results; the News filter empties the fused
+        // list, so the relaxed pass must return the raw Web results.
+        let results = agg
+            .search_with_options("relaxed query", &news_only_options(true))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2, "relaxed pass returns the raw results");
+        assert!(results.iter().all(|r| r.engine == "primary"));
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            1,
+            "no second engine round"
+        );
+        assert_eq!(
+            fallback_calls.load(Ordering::SeqCst),
+            0,
+            "fallback rescue must not run when the relaxed pass succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_relaxed_rescue_disabled_returns_empty() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let agg = relaxed_setup(Arc::clone(&primary_calls), Arc::clone(&fallback_calls)).await;
+
+        let results = agg
+            .search_with_options("relaxed query", &news_only_options(false))
+            .await
+            .unwrap();
+        assert!(
+            results.is_empty(),
+            "with rescue off both stages are skipped"
+        );
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_raw_empty_primary_enters_fallback_rescue() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let primary: Arc<dyn Engine> =
+            Arc::new(FakeEngine::new("primary", 0).with_call_counter(Arc::clone(&primary_calls)));
+        let registry = make_registry_with_engines(vec![
+            Arc::clone(&primary),
+            Arc::new(
+                FakeEngine::new("fallback", 0)
+                    .with_results(web_results("fallback", 1))
+                    .with_call_counter(Arc::clone(&fallback_calls)),
+            ),
+        ]);
+        let agg = Aggregator::new(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+        );
+
+        // Raw primary results are empty, so the relaxed pass is skipped
+        // and the historical fallback rescue runs.
+        let rescued = agg
+            .rescue_if_empty(
+                "raw empty query",
+                &["primary".to_string()],
+                &news_only_options(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].engine, "fallback");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -78,13 +78,35 @@ In pipeline terms:
   `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`) expires. At that point exactly one
   parallel request claims the half-open probe slot — every other concurrent
   request is refused for that engine until the probe records a success
-  (circuit closes) or a failure (circuit re-opens). Fallback engines rescue
-  empty result sets. If every attempted engine fails, `search` returns an
+  (circuit closes) or a failure (circuit re-opens). The aggregator carries
+  the claim as an RAII guard (`ProbeGuard` in `src/health.rs`) attached to
+  the engine's job: recording the outcome releases it idempotently, and
+  dropping it without recording (cancelled/abandoned probe) releases the
+  slot immediately while the circuit stays half-open, so the next caller
+  can probe right away. When the fused list is empty but engines returned
+  raw results that filters/freshness removed, a relaxed rescue pass
+  re-runs RRF/dedup/decoy/truncate on the same raw results with no filters
+  and no freshness override (no engine is called again); only if that is
+  still empty do unused fallback engines rescue the result set. Turning
+  `rescue_enabled` off disables both stages. If every attempted engine fails, `search` returns an
   engine error naming the failed engines (without entering rescue); if no
   engine may be attempted because every circuit is open, it returns an
   "unavailable: circuit breakers open" error. A partial failure with at
   least one successful engine — even one returning zero results — stays
   `Ok`, and results filtered down to empty still go through rescue.
+- **Search cache** (`src/cache.rs` `search_cache`, wired into the
+  aggregator by `AppServer`): before any circuit-breaker check or fan-out,
+  the final fused results are looked up under a deterministic key covering
+  the query, `max_results`, `rrf_k`, `dedup_threshold` (exact float bits),
+  the full filter set, freshness, decoy detection, and the rescue
+  settings — but not `concurrency_limit`, which only schedules engine
+  tasks and cannot change result content. A hit returns immediately
+  without calling engines or recording stats/circuit activity. Only the
+  final `Ok` outcome (after the relaxed/fallback rescue stages) is
+  stored — the all-engines-failed error is never cached, while an empty
+  `Ok` from successful engines is a real answer and is cached. Cache
+  read/write errors degrade to a miss / skipped store instead of failing
+  the search. Entries use the same `cache_ttl_seconds` TTL as pages.
 
 ## Fetch pipeline
 
@@ -94,8 +116,12 @@ In pipeline terms:
   `fec0::/10`), link-local, reserved/multicast/unspecified/broadcast
   (including discard `100::/64` and Teredo `2001::/32`), and cloud metadata
   endpoints (`169.254.169.254`, Alibaba `100.100.100.200`, metadata domains).
-  IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`), and 6to4
-  (`2002::/16`) embeddings are normalized before the check. Metadata **IP
+  IPv4-mapped IPv6 (`::ffff:127.0.0.1`), IPv4-compatible `::/96`
+  (`::127.0.0.1`, except `::` and `::1` which keep the IPv6 rules), NAT64
+  well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`), and 6to4
+  (`2002::/16`) embeddings are normalized to their embedded IPv4 address
+  before the check, so embedded metadata endpoints are blocked in every
+  form, even when private hosts are allowed. Metadata **IP
   literals** (`169.254.169.254`, `…250`, `…253`, `100.100.100.200`) stay
   blocked even when private hosts are allowed; metadata **domains**
   (`metadata.google.internal`, `metadata.azure.com`, …) are blocked only while
@@ -163,6 +189,15 @@ In pipeline terms:
   rebuilt once at startup to heal older databases.
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
   store is LRU-evicted to `cache_max_size_mb` (default 500 MB) after writes.
+  The total content size is tracked in memory (`AtomicI64`, seeded once at
+  startup after cleanup/enforcement): `put_page` adjusts it by the delta
+  for its URL, cleanup subtracts expired pages, and enforcement consults
+  the tracked figure — only when it exceeds the cap does enforcement
+  resync with one database SUM before evicting oldest-first. `stats()`
+  still reads the live database values. Limitation: the tracked total is
+  per `Cache` instance, so several instances on one database file in a
+  single process can let it drift until the next startup resync (the
+  server uses exactly one instance).
 
 ## Ask & paper graph
 
@@ -173,7 +208,9 @@ In pipeline terms:
   `max_results`, so citation `[1]` is the most relevant source, not merely
   the first search hit. The CLI backends run tool-less
   (`claude --tools "" --disallowedTools mcp__*`; `codex exec --sandbox
-  read-only --ephemeral`), the prompt tells the model to treat web content
+  read-only --ephemeral`), running in an empty scratch directory under the
+  system temp dir (`rush-search-agent-cli`) instead of the server's working
+  directory, the prompt tells the model to treat web content
   as untrusted evidence, and a timed-out CLI process is killed
   (`kill_on_drop` plus an explicit kill/reap on timeout).
 - **Paper graph fallback** (`src/paper_graph.rs`): OpenAlex is primary.
@@ -193,7 +230,14 @@ so it cannot be reached from the network without a proxy in front of it.
 Optionally, setting `RUSH_SEARCH_ADMIN_TOKEN` requires a matching
 `Authorization: Bearer` or `X-Admin-Token` header on every route except
 `GET /healthz` (including the dashboard); requests without a valid token get
-`401 {"error":"unauthorized"}`.
+`401 {"error":"unauthorized"}`. When **no** token is configured, real HTTP
+requests must additionally carry a loopback `Host` header (`localhost`,
+`127.0.0.0/8`, or `[::1]`, each with an optional port) on every route
+including `/healthz`; a missing or non-loopback `Host` gets
+`403 {"error":"forbidden_host"}` at the connection layer, which blocks
+DNS-rebinding pages from reaching the tokenless page through a browser.
+With a token configured the `Host` is not enforced and the token alone
+decides, as before.
 
 ### Enable
 
@@ -244,9 +288,17 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   and follows redirects itself, so only the initial URL is checked.
 - **Admin page has no authentication by default**: it is loopback-only and
   disabled by default; anyone who can reach the loopback interface can read
-  the (redacted) status/config endpoints. Setting
+  the (redacted) status/config endpoints. Without a token, real HTTP
+  requests must still carry a loopback `Host` header (any missing/foreign
+  `Host` gets 403, `/healthz` included), which stops browser-based
+  DNS-rebinding but not local processes. Setting
   `RUSH_SEARCH_ADMIN_TOKEN` optionally requires a token header on every
   route except `GET /healthz`. Do not expose it beyond loopback either way.
+- **Tracked cache size is per-instance**: the in-memory content total used
+  for size-cap enforcement lives on each `Cache` instance, so multiple
+  instances over one database file in a single process may drift from the
+  database until enforcement resyncs (over-cap) or the next startup seeds
+  it again. The server runs a single instance.
 - **The `ask` agent backend needs its own credentials**: the `api` backend
   requires an API key, and the `claude-code` / `codex` backends require that
   CLI installed and signed in. With the default `off` backend, `ask` is

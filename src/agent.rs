@@ -8,6 +8,7 @@ use crate::httpfetch::HttpFetcher;
 use crate::keystore::Keystore;
 use crate::url_safety::is_safe_url;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -275,13 +276,32 @@ async fn summarize_cli(
     let (cmd, args) = build_cli_command(&backend)
         .ok_or_else(|| AppError::ConfigError(format!("no CLI command for backend {backend:?}")))?;
     let prompt = build_prompt(query, pages);
-    run_cli_command(
+    // Run the CLI in an empty scratch directory under the system temp dir
+    // instead of inheriting the server's working directory, so web content
+    // cannot steer the model into reading project files/configs here.
+    let work_dir = cli_work_dir()?;
+    run_cli_command_with_cwd(
         &cmd,
         &args,
         &prompt,
         Duration::from_secs(config.agent.timeout_seconds),
+        Some(&work_dir),
     )
     .await
+}
+
+/// Empty scratch directory for CLI summarizer processes, under the system
+/// temp directory (`rush-search-agent-cli`). Created when missing and safe
+/// to reuse across calls and processes.
+fn cli_work_dir() -> Result<PathBuf, AppError> {
+    let dir = std::env::temp_dir().join("rush-search-agent-cli");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        AppError::ConfigError(format!(
+            "failed to create CLI work directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir)
 }
 
 /// Kill `child` and reap it, so no process outlives the error path.
@@ -301,18 +321,38 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
 /// [`kill_and_reap`] *before* the error is returned, so a timed-out CLI
 /// never lingers in the background. Stdout/stderr are drained concurrently
 /// so a chatty child cannot deadlock on a full pipe.
+#[cfg(test)]
 async fn run_cli_command(
     cmd: &str,
     args: &[String],
     input: &str,
     timeout_dur: Duration,
 ) -> Result<String, AppError> {
-    let mut child = tokio::process::Command::new(cmd)
+    run_cli_command_with_cwd(cmd, args, input, timeout_dur, None).await
+}
+
+/// [`run_cli_command`] with an optional working directory. The historical
+/// wrapper passes `None` (inherit the server cwd) so existing callers and
+/// tests keep their behaviour; the summarizer passes the empty temp
+/// scratch directory from [`cli_work_dir`].
+async fn run_cli_command_with_cwd(
+    cmd: &str,
+    args: &[String],
+    input: &str,
+    timeout_dur: Duration,
+    cwd: Option<&Path>,
+) -> Result<String, AppError> {
+    let mut command = tokio::process::Command::new(cmd);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| AppError::ConfigError(format!("failed to spawn '{cmd}': {e}")))?;
     let mut stdout_pipe = child
@@ -682,6 +722,43 @@ mod tests {
             }
             other => panic!("expected ConfigError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_cli_work_dir_under_temp_and_reusable() {
+        let first = cli_work_dir().unwrap();
+        assert!(
+            first.starts_with(std::env::temp_dir()),
+            "work dir must live under the system temp dir: {first:?}"
+        );
+        assert!(first.is_dir());
+        // Creating it again when it already exists must not fail.
+        let second = cli_work_dir().unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn test_cli_command_runs_in_given_cwd() {
+        let dir = cli_work_dir().unwrap();
+        let (cmd, args): (String, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "(Get-Location).Path".to_string(),
+                ],
+            )
+        } else {
+            ("pwd".to_string(), Vec::new())
+        };
+        let out = run_cli_command_with_cwd(&cmd, &args, "", Duration::from_secs(30), Some(&dir))
+            .await
+            .expect("cwd probe command should succeed");
+        let reported = std::fs::canonicalize(out.trim()).expect("child reported a real path");
+        let expected = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(reported, expected, "child cwd must be the scratch dir");
     }
 
     #[test]

@@ -147,39 +147,78 @@ impl CircuitBreaker {
         self.inner.probe_in_flight.store(false, Ordering::SeqCst);
     }
 
-    /// True when a request to this engine may go through right now.
-    /// An `Open` circuit transitions to `HalfOpen` once the cooldown elapsed,
-    /// and only the first caller after the cooldown claims the single probe:
-    /// parallel callers receive `false` while that probe is in flight.
-    pub async fn can_attempt(&self) -> bool {
+    /// Readiness decision shared by [`CircuitBreaker::can_attempt`] and
+    /// [`CircuitBreaker::can_attempt_with_guard`]: an attempt is either
+    /// refused, allowed without claiming anything (closed circuit), or
+    /// allowed as the single half-open probe (slot claimed atomically).
+    async fn try_attempt(&self) -> AttemptKind {
         let state = *self.inner.state.read().await;
         match state {
-            CircuitState::Closed => true,
-            CircuitState::HalfOpen => self.try_claim_probe(),
+            CircuitState::Closed => AttemptKind::AllowedUnclaimed,
+            CircuitState::HalfOpen => {
+                if self.try_claim_probe() {
+                    AttemptKind::AllowedProbe
+                } else {
+                    AttemptKind::Refused
+                }
+            }
             CircuitState::Open => {
                 let opened_at = *self.inner.opened_at.read().await;
                 let ready = opened_at
                     .map(|opened| opened.elapsed() >= self.inner.cooldown)
                     .unwrap_or(true);
                 if !ready {
-                    return false;
+                    return AttemptKind::Refused;
                 }
                 // Claim + transition under the write lock so exactly one
                 // parallel caller wins the probe slot.
                 let mut guard = self.inner.state.write().await;
                 match *guard {
-                    CircuitState::Closed => true,
-                    CircuitState::HalfOpen => self.try_claim_probe(),
+                    CircuitState::Closed => AttemptKind::AllowedUnclaimed,
+                    CircuitState::HalfOpen => {
+                        if self.try_claim_probe() {
+                            AttemptKind::AllowedProbe
+                        } else {
+                            AttemptKind::Refused
+                        }
+                    }
                     CircuitState::Open => {
                         if !self.try_claim_probe() {
-                            return false;
+                            return AttemptKind::Refused;
                         }
                         *guard = CircuitState::HalfOpen;
                         self.set_state_mirror(CircuitState::HalfOpen);
-                        true
+                        AttemptKind::AllowedProbe
                     }
                 }
             }
+        }
+    }
+
+    /// True when a request to this engine may go through right now.
+    /// An `Open` circuit transitions to `HalfOpen` once the cooldown elapsed,
+    /// and only the first caller after the cooldown claims the single probe:
+    /// parallel callers receive `false` while that probe is in flight.
+    ///
+    /// Limitation: this boolean form claims the probe slot without handing
+    /// back anything that could release it if the caller is cancelled before
+    /// recording an outcome. Prefer [`CircuitBreaker::can_attempt_with_guard`]
+    /// for new callers; the boolean form stays for existing callers that
+    /// always record success/failure afterwards.
+    pub async fn can_attempt(&self) -> bool {
+        !matches!(self.try_attempt().await, AttemptKind::Refused)
+    }
+
+    /// Like [`CircuitBreaker::can_attempt`], but an allowed attempt carries
+    /// a [`ProbeGuard`]: dropping the guard (task cancelled, future aborted)
+    /// releases a claimed probe slot, so the next caller can probe right
+    /// away while the circuit stays half-open. Hold the guard for the whole
+    /// duration of the engine call and record the outcome through it.
+    pub async fn can_attempt_with_guard(&self) -> Option<ProbeGuard> {
+        match self.try_attempt().await {
+            AttemptKind::Refused => None,
+            AttemptKind::AllowedUnclaimed => Some(ProbeGuard::new(self.clone(), false)),
+            AttemptKind::AllowedProbe => Some(ProbeGuard::new(self.clone(), true)),
         }
     }
 
@@ -226,6 +265,75 @@ impl CircuitBreaker {
         *self.inner.state.write().await = CircuitState::Open;
         self.set_state_mirror(CircuitState::Open);
         *self.inner.opened_at.write().await = Some(Instant::now());
+    }
+}
+
+/// Outcome of a single readiness check inside [`CircuitBreaker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptKind {
+    /// Caller refused: open circuit still cooling down, or another probe
+    /// is already in flight.
+    Refused,
+    /// Caller allowed on a closed circuit; no probe slot claimed.
+    AllowedUnclaimed,
+    /// Caller allowed as the one half-open probe; the slot is claimed.
+    AllowedProbe,
+}
+
+/// RAII handle for one granted attempt, returned by
+/// [`CircuitBreaker::can_attempt_with_guard`].
+///
+/// The guard owns the half-open probe slot when the attempt claimed one:
+/// [`Drop`] releases the slot exactly once, so a probe task that is
+/// cancelled or abandoned mid-flight frees the slot for the next caller
+/// (the circuit itself stays half-open). Recording the outcome through
+/// [`ProbeGuard::record_success`] / [`ProbeGuard::record_failure`] marks
+/// the guard released first, so the later drop is a no-op and can never
+/// release a *newer* caller's probe that started after this one recorded.
+/// Guards for closed-circuit attempts claimed nothing and drop silently.
+#[derive(Debug)]
+pub struct ProbeGuard {
+    breaker: CircuitBreaker,
+    claimed: bool,
+    released: AtomicBool,
+}
+
+impl ProbeGuard {
+    fn new(breaker: CircuitBreaker, claimed: bool) -> Self {
+        Self {
+            breaker,
+            claimed,
+            released: AtomicBool::new(false),
+        }
+    }
+
+    /// True when this guard holds the half-open probe slot.
+    pub fn is_probe(&self) -> bool {
+        self.claimed
+    }
+
+    /// Record a successful attempt through the breaker (closes the circuit
+    /// and releases the probe slot), and mark this guard released so its
+    /// drop stays a no-op.
+    pub async fn record_success(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.breaker.record_success().await;
+    }
+
+    /// Record a failed attempt through the breaker (same release rules as
+    /// [`ProbeGuard::record_success`]); returns true when this failure
+    /// opened the circuit.
+    pub async fn record_failure(&self) -> bool {
+        self.released.store(true, Ordering::SeqCst);
+        self.breaker.record_failure().await
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if self.claimed && !self.released.swap(true, Ordering::SeqCst) {
+            self.breaker.release_probe();
+        }
     }
 }
 
@@ -420,5 +528,101 @@ mod tests {
             !cb.can_attempt().await,
             "re-opened circuit cools down again"
         );
+    }
+
+    #[tokio::test]
+    async fn test_probe_guard_drop_without_record_frees_slot() {
+        let cb = breaker();
+        for _ in 0..3 {
+            cb.record_failure().await;
+        }
+        assert_eq!(cb.state().await, CircuitState::Open);
+
+        tokio::time::sleep(TINY_COOLDOWN + Duration::from_millis(30)).await;
+        let guard = cb
+            .can_attempt_with_guard()
+            .await
+            .expect("cooldown elapsed: probe guard granted");
+        assert!(guard.is_probe(), "half-open attempt must claim the slot");
+        assert!(
+            cb.can_attempt_with_guard().await.is_none(),
+            "parallel caller refused while the guard is held"
+        );
+
+        // Dropping the guard without recording (cancelled probe task) must
+        // free the slot immediately, leaving the circuit half-open.
+        drop(guard);
+        assert_eq!(cb.state().await, CircuitState::HalfOpen);
+        let next = cb
+            .can_attempt_with_guard()
+            .await
+            .expect("next caller may probe right after the drop");
+        assert!(next.is_probe());
+
+        next.record_success().await;
+        assert_eq!(cb.state().await, CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_probe_guard_drop_after_record_does_not_steal_new_probe() {
+        let cb = breaker();
+        for _ in 0..3 {
+            cb.record_failure().await;
+        }
+        tokio::time::sleep(TINY_COOLDOWN + Duration::from_millis(30)).await;
+
+        let first = cb.can_attempt_with_guard().await.expect("first probe");
+        assert!(first.record_failure().await, "failed probe re-opens");
+        assert_eq!(cb.state().await, CircuitState::Open);
+
+        tokio::time::sleep(TINY_COOLDOWN + Duration::from_millis(30)).await;
+        let second = cb
+            .can_attempt_with_guard()
+            .await
+            .expect("second probe after cooldown");
+        assert!(second.is_probe());
+
+        // The first guard already recorded; dropping it late must be a
+        // no-op and must not release the second probe's slot.
+        drop(first);
+        assert!(
+            cb.can_attempt_with_guard().await.is_none(),
+            "second probe still holds the slot after the stale guard drops"
+        );
+
+        second.record_success().await;
+        drop(second);
+        assert_eq!(cb.state().await, CircuitState::Closed);
+        let allowed = cb
+            .can_attempt_with_guard()
+            .await
+            .expect("closed circuit allows attempts again");
+        assert!(!allowed.is_probe(), "closed attempt claims no probe slot");
+    }
+
+    #[tokio::test]
+    async fn test_probe_guard_single_winner_under_concurrency() {
+        let cb = breaker();
+        for _ in 0..3 {
+            cb.record_failure().await;
+        }
+        tokio::time::sleep(TINY_COOLDOWN + Duration::from_millis(30)).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cb = cb.clone();
+            handles.push(tokio::spawn(
+                async move { cb.can_attempt_with_guard().await },
+            ));
+        }
+        // Keep every guard alive until the join completes: a guard dropped
+        // inside its task would legitimately free the slot for the next one.
+        let mut guards = Vec::new();
+        for handle in handles {
+            guards.push(handle.await.expect("probe task"));
+        }
+        let winners = guards.iter().filter(|guard| guard.is_some()).count();
+        assert_eq!(winners, 1, "exactly one parallel caller may hold a guard");
+        assert_eq!(cb.state().await, CircuitState::HalfOpen);
     }
 }

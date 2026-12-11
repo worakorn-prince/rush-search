@@ -11,7 +11,7 @@ use crate::fetcher::FetchedPage;
 use crate::thai::{has_thai, loose_form, segment_for_index, word_tokens};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,20 @@ pub struct Cache {
     readers: Vec<Arc<Mutex<Connection>>>,
     reader_cursor: AtomicUsize,
     config: AppConfig,
+    /// Running total of `LENGTH(content)` over `pages`, maintained in memory
+    /// so the write path never rescans the table (see `put_page` /
+    /// `enforce_size_limit`). Seeded once in [`Cache::new`] after the
+    /// startup cleanup/enforcement and resynced by a single SUM whenever
+    /// enforcement actually has to evict.
+    ///
+    /// Limitation: the total is per-instance. Several `Cache` instances on
+    /// the same database file inside one process can let it drift (each
+    /// only sees its own writes); the server uses a single instance, and
+    /// the next startup resyncs from the database anyway.
+    total_content_bytes: AtomicI64,
+    /// False only during `Cache::new`'s startup cleanup/enforcement, which
+    /// run against the database before the tracked total is seeded.
+    size_initialized: AtomicBool,
 }
 
 impl Cache {
@@ -87,11 +101,23 @@ impl Cache {
             readers,
             reader_cursor: AtomicUsize::new(0),
             config: config.clone(),
+            total_content_bytes: AtomicI64::new(0),
+            size_initialized: AtomicBool::new(false),
         };
 
-        // Run cleanup on startup
+        // Run cleanup on startup (against the database; the tracked total
+        // is not seeded yet).
         cache.cleanup_expired()?;
         cache.enforce_size_limit()?;
+
+        // Seed the tracked content total once, after startup
+        // cleanup/enforcement, with a single SUM.
+        let total = {
+            let conn = cache.lock_conn();
+            Self::sum_content_bytes(&conn)?
+        };
+        cache.total_content_bytes.store(total, Ordering::SeqCst);
+        cache.size_initialized.store(true, Ordering::SeqCst);
 
         Ok(cache)
     }
@@ -114,6 +140,37 @@ impl Cache {
     /// panicking (a panic elsewhere must not make the cache unusable).
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Total `LENGTH(content)` over `pages` from the database. Used to seed
+    /// the tracked total at startup, to resync it inside
+    /// `enforce_size_limit` when eviction is actually needed, and by
+    /// `stats` — never per write.
+    fn sum_content_bytes(conn: &Connection) -> Result<i64, AppError> {
+        conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM pages",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| AppError::ConfigError(format!("get cache size failed: {e}")))
+    }
+
+    /// `LENGTH(content)` summed in Rust over the oldest `limit` pages (the
+    /// next eviction batch), so eviction accounting needs no rescan.
+    fn oldest_batch_bytes(conn: &Connection, limit: i64) -> Result<i64, AppError> {
+        let mut stmt = conn
+            .prepare("SELECT LENGTH(content) FROM pages ORDER BY fetched_at ASC LIMIT ?1")
+            .map_err(|e| AppError::ConfigError(format!("prepare eviction batch failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![limit], |row| row.get::<_, i64>(0))
+            .map_err(|e| AppError::ConfigError(format!("eviction batch query failed: {e}")))?;
+        let mut total = 0i64;
+        for row in rows {
+            total += row.map_err(|e| {
+                AppError::ConfigError(format!("read eviction batch row failed: {e}"))
+            })?;
+        }
+        Ok(total)
     }
 
     fn lock_reader(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -431,6 +488,17 @@ impl Cache {
 
         {
             let conn = self.lock_conn();
+            // Size of the row being replaced (0 for a fresh URL), so the
+            // tracked total can be adjusted by the delta instead of
+            // rescanning the whole table.
+            let old_len: Option<i64> = conn
+                .query_row(
+                    "SELECT LENGTH(content) FROM pages WHERE url = ?1",
+                    params![page.url],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::ConfigError(format!("lookup page size failed: {e}")))?;
             conn.execute(
                 "INSERT INTO pages (url, content_hash, content, content_type, title, fetched_at, expires_at, content_seg, title_seg, loose)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -458,6 +526,15 @@ impl Cache {
                 ],
             )
             .map_err(|e| AppError::ConfigError(format!("upsert page failed: {e}")))?;
+
+            // Adjust the tracked total by the size delta (SQLite LENGTH of
+            // text counts characters, hence `chars().count()` to match).
+            if self.size_initialized.load(Ordering::SeqCst) {
+                self.total_content_bytes.fetch_add(
+                    page.content.chars().count() as i64 - old_len.unwrap_or(0),
+                    Ordering::SeqCst,
+                );
+            }
         }
 
         // Enforce the size limit after the write, outside the connection lock
@@ -666,6 +743,26 @@ impl Cache {
         let conn = self.lock_conn();
         let now = Self::now();
 
+        // Size of the pages about to expire, so the tracked total can be
+        // adjusted by exactly what the delete removes.
+        let expired_bytes: i64 = {
+            let mut stmt = conn
+                .prepare("SELECT LENGTH(content) FROM pages WHERE expires_at <= ?1")
+                .map_err(|e| {
+                    AppError::ConfigError(format!("prepare expired size query failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![now], |row| row.get::<_, i64>(0))
+                .map_err(|e| AppError::ConfigError(format!("expired size query failed: {e}")))?;
+            let mut total = 0i64;
+            for row in rows {
+                total += row.map_err(|e| {
+                    AppError::ConfigError(format!("read expired size row failed: {e}"))
+                })?;
+            }
+            total
+        };
+
         let deleted_pages = conn
             .execute("DELETE FROM pages WHERE expires_at <= ?1", params![now])
             .map_err(|e| AppError::ConfigError(format!("delete expired pages failed: {e}")))?;
@@ -679,34 +776,47 @@ impl Cache {
                 AppError::ConfigError(format!("delete expired search cache failed: {e}"))
             })?;
 
+        if self.size_initialized.load(Ordering::SeqCst) {
+            self.total_content_bytes
+                .fetch_add(-expired_bytes, Ordering::SeqCst);
+        }
+
         Ok(deleted_pages + deleted_search)
     }
 
     /// Enforce cache size limit by evicting oldest entries (LRU by fetched_at).
+    ///
+    /// The tracked in-memory total decides whether anything must happen:
+    /// at or under the cap this returns without touching the database. Only
+    /// when the tracked total is over the cap (or at startup, before the
+    /// total is seeded) does it resync from the database with one SUM,
+    /// evict oldest-first in batches while subtracting each batch's size
+    /// from the resynced figure, and finally store the remaining total so
+    /// it matches the database again.
     pub fn enforce_size_limit(&self) -> Result<usize, AppError> {
-        let max_size_bytes = self.config.cache.cache_max_size_mb * 1024 * 1024;
+        let max_size_bytes = (self.config.cache.cache_max_size_mb * 1024 * 1024) as i64;
+        let initialized = self.size_initialized.load(Ordering::SeqCst);
 
-        let conn = self.lock_conn();
-
-        // Get current cache size
-        let current_size: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM pages",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| AppError::ConfigError(format!("get cache size failed: {e}")))?;
-
-        if current_size <= max_size_bytes as i64 {
+        if initialized && self.total_content_bytes.load(Ordering::SeqCst) <= max_size_bytes {
             return Ok(0);
         }
 
-        // Delete oldest entries until under limit
-        let mut deleted = 0;
-        let mut remaining = current_size;
+        let conn = self.lock_conn();
 
-        // We delete in batches of oldest entries
-        while remaining > max_size_bytes as i64 {
+        // Resync once from the database before evicting.
+        let mut remaining = Self::sum_content_bytes(&conn)?;
+        if initialized {
+            self.total_content_bytes.store(remaining, Ordering::SeqCst);
+        }
+        if remaining <= max_size_bytes {
+            return Ok(0);
+        }
+
+        // Delete oldest entries in batches until under limit, tracking the
+        // remaining size from each batch's own lengths (no per-batch rescan).
+        let mut deleted = 0;
+        while remaining > max_size_bytes {
+            let batch_bytes = Self::oldest_batch_bytes(&conn, 100)?;
             let deleted_count = conn
                 .execute(
                     "DELETE FROM pages WHERE rowid IN (
@@ -721,15 +831,11 @@ impl Cache {
             }
 
             deleted += deleted_count;
+            remaining = (remaining - batch_bytes).max(0);
+        }
 
-            // Recalculate size
-            remaining = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM pages",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| AppError::ConfigError(format!("get cache size failed: {e}")))?;
+        if initialized {
+            self.total_content_bytes.store(remaining, Ordering::SeqCst);
         }
 
         Ok(deleted)
@@ -1658,5 +1764,128 @@ mod tests {
         assert_eq!(async_stats.page_count, sync_stats.page_count);
         assert_eq!(async_stats.search_count, sync_stats.search_count);
         assert_eq!(async_stats.total_size_bytes, sync_stats.total_size_bytes);
+    }
+
+    #[test]
+    fn test_tracked_total_upsert_same_url_does_not_inflate() {
+        let (mut config, _temp) = test_config();
+        config.cache.cache_max_size_mb = 1;
+        let cache = Cache::new(&config).unwrap();
+
+        // Same 600 KB page rewritten five times: the tracked total must
+        // stay at one copy (600_000 chars), never grow past the 1 MB cap
+        // and evict the page it just wrote.
+        let content = "x".repeat(600_000);
+        for _ in 0..5 {
+            cache
+                .put_page(&make_fetched_page("https://example.com/repeat", &content))
+                .unwrap();
+        }
+
+        assert_eq!(
+            cache.total_content_bytes.load(Ordering::SeqCst),
+            600_000,
+            "tracked total must count the URL once"
+        );
+        let stats = cache.stats().unwrap();
+        assert_eq!(stats.page_count, 1);
+        assert_eq!(stats.total_size_bytes, 600_000);
+        assert!(
+            cache
+                .get_page("https://example.com/repeat")
+                .unwrap()
+                .is_some(),
+            "page must survive repeated upserts under the cap"
+        );
+    }
+
+    #[test]
+    fn test_tracked_total_many_writes_evict_to_cap() {
+        let (mut config, _temp) = test_config();
+        config.cache.cache_max_size_mb = 1;
+        let cache = Cache::new(&config).unwrap();
+
+        let large = "y".repeat(500_000);
+        for i in 0..5 {
+            cache
+                .put_page(&make_fetched_page(
+                    &format!("https://example.com/many-{i}"),
+                    &large,
+                ))
+                .unwrap();
+        }
+
+        let stats = cache.stats().unwrap();
+        assert!(
+            stats.total_size_bytes <= 1024 * 1024,
+            "stats: {}",
+            stats.total_size_bytes
+        );
+        assert!(stats.page_count < 5, "oldest pages must be evicted");
+        assert_eq!(
+            cache.total_content_bytes.load(Ordering::SeqCst),
+            stats.total_size_bytes as i64,
+            "tracked total must match the database after eviction"
+        );
+    }
+
+    #[test]
+    fn test_tracked_total_cleanup_and_reopen_resync() {
+        let (config, _temp) = test_config();
+        let cache = Cache::new(&config).unwrap();
+
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/keep",
+                "keep-content",
+            ))
+            .unwrap();
+        cache
+            .put_page(&make_fetched_page(
+                "https://example.com/drop",
+                "drop-content-longer",
+            ))
+            .unwrap();
+        assert_eq!(
+            cache.total_content_bytes.load(Ordering::SeqCst),
+            "keep-content".len() as i64 + "drop-content-longer".len() as i64
+        );
+
+        // Cleanup adjusts the tracked total by the expired page's size.
+        {
+            let conn = cache.lock_conn();
+            conn.execute(
+                "UPDATE pages SET expires_at = ?1 WHERE url = ?2",
+                params![0, "https://example.com/drop"],
+            )
+            .unwrap();
+        }
+        cache.cleanup_expired().unwrap();
+        assert_eq!(
+            cache.total_content_bytes.load(Ordering::SeqCst),
+            "keep-content".len() as i64,
+            "cleanup must subtract the expired page"
+        );
+
+        // Reopening the same database reseeds the tracked total from SUM,
+        // and further writes keep adjusting it (cap enforcement included).
+        drop(cache);
+        let reopened = Cache::new(&config).unwrap();
+        assert_eq!(
+            reopened.total_content_bytes.load(Ordering::SeqCst),
+            "keep-content".len() as i64
+        );
+        reopened
+            .put_page(&make_fetched_page(
+                "https://example.com/after",
+                "after-reopen",
+            ))
+            .unwrap();
+        let stats = reopened.stats().unwrap();
+        assert_eq!(stats.page_count, 2);
+        assert_eq!(
+            reopened.total_content_bytes.load(Ordering::SeqCst),
+            stats.total_size_bytes as i64
+        );
     }
 }

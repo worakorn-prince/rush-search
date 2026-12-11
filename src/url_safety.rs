@@ -119,10 +119,14 @@ fn is_metadata_endpoint(ip: &IpAddr) -> bool {
 
 /// Fold IPv6 addresses that embed an IPv4 address into that IPv4 address.
 ///
-/// Three encodings are handled:
+/// Five encodings are handled:
 /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) via `Ipv6Addr::to_ipv4_mapped`.
+/// - IPv4-compatible IPv6 (`::/96`, segments 0–5 zero): the last 32 bits are
+///   the embedded IPv4 address — except `::` (unspecified) and `::1`
+///   (loopback), which keep the plain IPv6 checks.
 /// - NAT64 well-known prefix `64:ff9b::/96` (RFC 6052): the last 32 bits are
 ///   the embedded IPv4 address.
+/// - NAT64 local-use prefix `64:ff9b:1::/48` (RFC 6052): same, last 32 bits.
 /// - 6to4 (`2002::/16`, RFC 3056): the 32 bits after the prefix (segments 1
 ///   and 2) are the embedded IPv4 address.
 ///
@@ -137,13 +141,33 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
         return IpAddr::V4(v4);
     }
     let segments = v6.segments();
+    // IPv4-compatible ::/96: segments 0-5 are zero, so the address is
+    // ::a.b.c.d. The unspecified address :: and the loopback ::1 are NOT
+    // folded: they keep the IPv6 rules below (unspecified stays reserved,
+    // ::1 stays loopback).
+    let is_ipv4_compatible = segments[..6].iter().all(|&segment| segment == 0)
+        && !(segments[6] == 0 && segments[7] == 0)
+        && !(segments[6] == 0 && segments[7] == 1);
+    if is_ipv4_compatible {
+        let octets = [
+            (segments[6] >> 8) as u8,
+            (segments[6] & 0x00ff) as u8,
+            (segments[7] >> 8) as u8,
+            (segments[7] & 0x00ff) as u8,
+        ];
+        return IpAddr::V4(Ipv4Addr::from(octets));
+    }
     let is_nat64 = segments[0] == 0x0064
         && segments[1] == 0xff9b
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
         && segments[5] == 0;
-    if is_nat64 {
+    // NAT64 local-use 64:ff9b:1::/48: only the first 48 bits (segments 0-2)
+    // are the prefix; the embedded IPv4 is still the last 32 bits.
+    let is_nat64_local_use =
+        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    if is_nat64 || is_nat64_local_use {
         let octets = [
             (segments[6] >> 8) as u8,
             (segments[6] & 0x00ff) as u8,
@@ -575,6 +599,43 @@ mod tests {
         let config = test_config(false);
         assert!(is_safe_url("http://192.0.1.1", &config).is_ok());
         assert!(is_safe_url("http://192.88.100.1", &config).is_ok());
+    }
+
+    #[test]
+    fn test_ipv4_compatible_ipv6_embedded_ipv4_blocked() {
+        let config = test_config(false);
+        // ::/96 compatible forms embed the IPv4 in the last 32 bits.
+        assert!(is_safe_url("http://[::127.0.0.1]", &config).is_err());
+        assert!(is_safe_url("http://[::10.0.0.1]", &config).is_err());
+        assert!(is_safe_url("http://[::169.254.0.1]", &config).is_err());
+        // Public embedded addresses stay allowed.
+        assert!(is_safe_url("http://[::8.8.8.8]", &config).is_ok());
+        // ::1 keeps the IPv6 loopback rule rather than folding to 0.0.0.1.
+        assert!(is_safe_url("http://[::1]", &config).is_err());
+        // :: (unspecified) stays blocked as reserved.
+        assert!(is_safe_url("http://[::]", &config).is_err());
+    }
+
+    #[test]
+    fn test_nat64_local_use_embedded_ipv4_blocked() {
+        let config = test_config(false);
+        // 64:ff9b:1::7f00:1 embeds 127.0.0.1 in the last 32 bits.
+        assert!(is_safe_url("http://[64:ff9b:1::7f00:1]", &config).is_err());
+        assert!(is_safe_url("http://[64:ff9b:1::a00:1]", &config).is_err());
+        // Public embedded address stays allowed.
+        assert!(is_safe_url("http://[64:ff9b:1::808:808]", &config).is_ok());
+    }
+
+    #[test]
+    fn test_embedded_metadata_blocked_with_allow_private() {
+        let config_allow = test_config(true);
+        // Embedded loopback is permitted with the escape hatch ...
+        assert!(is_safe_url("http://[::127.0.0.1]", &config_allow).is_ok());
+        assert!(is_safe_url("http://[64:ff9b:1::7f00:1]", &config_allow).is_ok());
+        // ... but embedded metadata endpoints stay blocked in both new forms.
+        assert!(is_safe_url("http://[::100.100.100.200]", &config_allow).is_err());
+        assert!(is_safe_url("http://[64:ff9b:1::6464:64c8]", &config_allow).is_err());
+        assert!(is_safe_url("http://[::169.254.169.254]", &config_allow).is_err());
     }
 
     #[test]

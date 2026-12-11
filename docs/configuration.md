@@ -78,10 +78,10 @@ two differ.
 | `RUSH_SEARCH_AGENT_API_URL` | `https://api.openai.com/v1/chat/completions` | LLM API endpoint used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
-| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | Agent request timeout in seconds: LLM calls (`api`) and CLI backends (`claude-code`/`codex`, killed on timeout). |
-| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. Accepts loopback addresses only; no authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set. |
+| `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | Agent request timeout in seconds: LLM calls (`api`) and CLI backends (`claude-code`/`codex`, killed on timeout; the CLIs run in an empty scratch dir under the system temp dir, not the server's working directory). |
+| `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. Accepts loopback addresses only; no authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set (without a token, requests must still carry a loopback `Host` header). |
 | `RUSH_SEARCH_ADMIN_BIND` | `127.0.0.1:7878` | Bind address for the admin HTTP page. Must be a loopback address (e.g. `127.0.0.1:7878` or `[::1]:7878`). |
-| `RUSH_SEARCH_ADMIN_TOKEN` | *(unset)* | Optional admin token. Empty/whitespace means unset (loopback-only, no authentication — the default). When set, every admin route except `GET /healthz` requires a matching `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header and otherwise returns `401 {"error":"unauthorized"}`. The value is never logged or shown in `/api/config` or the dashboard. Not currently in the `.env.example` template. |
+| `RUSH_SEARCH_ADMIN_TOKEN` | *(unset)* | Optional admin token. Empty/whitespace means unset (loopback-only, no authentication — the default; real HTTP requests must then carry a loopback `Host` header — `localhost`, `127.0.0.0/8`, or `[::1]`, port optional — on every route including `GET /healthz`, otherwise `403 {"error":"forbidden_host"}`). When set, every admin route except `GET /healthz` requires a matching `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header and otherwise returns `401 {"error":"unauthorized"}`; the `Host` is not enforced in token mode. The value is never logged or shown in `/api/config` or the dashboard. Not currently in the `.env.example` template. |
 
 ## Configuration notes
 
@@ -116,7 +116,9 @@ two differ.
   (`RUSH_SEARCH_AGENT_API_KEY` or the keystore `agent_api_key` entry); the
   `claude-code` / `codex` backends need that CLI on `PATH`.
 - **Admin page**: disabled by default and loopback-only. Authentication is
-  off by default; set `RUSH_SEARCH_ADMIN_TOKEN` to require the token header
+  off by default, but without a token real HTTP requests must carry a
+  loopback `Host` header (missing/foreign `Host` → 403 on every route,
+  `/healthz` included). Set `RUSH_SEARCH_ADMIN_TOKEN` to require the token header
   described above on every route except `GET /healthz`. `/api/status`
   reports per-engine `successes`/`failures`/`last_error` counters plus the
   live circuit-breaker state (`circuit_state` and `consecutive_failures`)
@@ -129,7 +131,10 @@ two differ.
   (score × 0.1) rather than removed. If every attempted engine fails, or
   every circuit breaker is open, `search` returns an engine error naming
   the failed/unavailable engines instead of an empty result, so "system
-  down" is distinguishable from "no results".
+  down" is distinguishable from "no results". Identical repeated searches
+  are served from the search cache (`RUSH_SEARCH_CACHE_TTL_SECONDS`) when
+  every result-affecting option matches; results filtered down to empty
+  first go through the relaxed rescue pass, then fallback engines.
 - **Paper graph**: `paper_graph` looks up citations on OpenAlex first
   (base URL `RUSH_SEARCH_OPENALEX_BASE_URL`, default
   `https://api.openalex.org`). When OpenAlex cannot resolve the root work,
