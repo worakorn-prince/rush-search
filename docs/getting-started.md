@@ -222,7 +222,7 @@ No Rust toolchain needed — pick any of these:
 
 Download the asset for your platform from the
 [releases page](https://github.com/worakorn-prince/rush-search/releases)
-(tag `v0.2.2`; newer tags follow the same names):
+(tag `v0.2.3`; newer tags follow the same names):
 
 | Platform | Asset |
 |----------|-------|
@@ -354,7 +354,7 @@ that token in an `Authorization: Bearer <token>` or
 | `ping` | `echo?` | text | Connectivity check; returns `pong` (plus `echo`) and `uptime_ms`. |
 | `server_info` | — | JSON | Returns server identity: `{ "name": "rush-search", "version": "..." }`. |
 | `engines` | — | JSON | Lists registered engines with `name`, `description`, `categories`. |
-| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. |
+| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. If every attempted engine fails (or every circuit is open), returns an engine error naming them instead of an empty result. |
 | `fetch` | `url`, `max_chars?`, `force_browser?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects) → reader-mode extraction → cache → truncate. Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
 | `fetch_batch` | `urls` (1–50), `max_chars?`, `force_browser?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
@@ -362,7 +362,7 @@ that token in an `Authorization: Bearer <token>` or
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
 | `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Streams to a temporary `.part` file, renamed into place on success (never overwrites — collisions become `name-1.ext`, `name-2.ext`, …); `resume: true` continues an interrupted transfer from the `.part` file via HTTP Range, and a failed transfer keeps the `.part` file only in that case. Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
-| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). Scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
+| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). PDF text is decoded font-aware (`ToUnicode` first, then Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`); scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
 | `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; when it cannot resolve the root, Crossref answers instead (by DOI, or by title text), and when a references/citations side comes back empty, Semantic Scholar fills it. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
 | `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Searches and fetches a candidate pool of up to 3× `max_results` pages (bounded by the search ceiling of 10), ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
 

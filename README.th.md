@@ -29,7 +29,10 @@ openalex, pubmed, github, semanticscholar, and gdelt.
   Scholar (academic), GitHub (code), and GDELT (news), fused with Reciprocal
   Rank Fusion (RRF), deduplicated,
   filtered, and attributed per engine. Circuit breaker + fallback-engine rescue
-  when a primary engine fails.
+  when a primary engine fails. Deduplication is host-aware (same host +
+  matching numeric title tokens), decoy-like results are demoted (×0.1) rather
+  than dropped, and if every attempted engine fails `search` returns an engine
+  error naming them instead of an empty result.
 - **Fetch**: single-URL fetch with an SSRF guard (DNS-resolved IPs are
   validated fail-closed and pinned per hop), manual redirect validation,
   capped streaming reads, reader-mode extraction, content hashing and
@@ -60,7 +63,9 @@ openalex, pubmed, github, semanticscholar, and gdelt.
 - **Compare**: fetch 2–10 URLs and compare their content — size, pairwise
   Jaccard similarity, terms shared by every page and terms unique to each page.
 - **Document reading**: extract text from PDF/DOCX documents (`read_doc`) via
-  URL (SSRF-guarded) or a local file inside the configured sandbox. Scanned
+  URL (SSRF-guarded) or a local file inside the configured sandbox. PDF text
+  is decoded font-aware (`ToUnicode` CMap first, then CID-as-Unicode for
+  Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`). Scanned
   PDFs without a text layer are OCR'd (first 3 pages) when the external
   `pdftoppm` and `tesseract` tools are installed.
 - **Output formats**: JSON (structured) or Markdown (human/LLM readable) per
@@ -344,7 +349,7 @@ Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults
 | `ping` | `echo?` | text | Connectivity check; returns `pong` (plus `echo`) and `uptime_ms`. |
 | `server_info` | — | JSON | Returns server identity: `{ "name": "rush-search", "version": "..." }`. |
 | `engines` | — | JSON | Lists registered engines with `name`, `description`, `categories`. |
-| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. |
+| `search` | `query`, `max_results?`, `categories?`, `include_domains?`, `exclude_domains?`, `include_text?`, `exclude_text?`, `freshness?`, `format?` | JSON | Fans out to engines concurrently, fuses with RRF, deduplicates, filters, and returns ranked results with engine attribution. If every attempted engine fails (or every circuit is open), returns an engine error naming them instead of an empty result. |
 | `fetch` | `url`, `max_chars?`, `force_browser?`, `format?` | JSON | SSRF guard → cache lookup → HTTP (manual redirects, DNS-pinned) → reader-mode extraction → cache → truncate. `force_browser: true` prefers the browser render when the browser backend is enabled (falls back to the HTTP result otherwise). Returns `url`, `content`, `content_type`, `title`, `metadata`, `hash`. |
 | `fetch_batch` | `urls` (1–50), `max_chars?`, `force_browser?`, `format?` | JSON | Fetches many URLs concurrently (bounded by `max_concurrent_fetch`); one entry per URL with content or an `error`. `force_browser` applies per URL. |
 | `research` | `query`, `max_results?` (1–10), `max_chars?`, `format?` | Markdown | Searches, then fetches the extracted content of the top `max_results` pages in one pass; per-page failures are reported per item. |
@@ -352,7 +357,7 @@ Priority: `RUSH_SEARCH_*` environment variables > `.env` file > defaults
 | `extract_structured` | `url`, `format?` | JSON | SSRF-guarded fetch (5 MiB cap) of an HTML page, returning `title`, `canonical`, `open_graph`, `twitter`, `meta`, parsed `json_ld` (with `invalid_json_ld` count) and `microdata` items. Rejects non-HTML content types. |
 | `compare` | `urls` (2–10), `max_chars?`, `format?` | JSON | Fetches several URLs and compares their extracted content lexically: per-page `chars`/`words`/`tokens`/`ok`/`error`, pairwise Jaccard similarity, terms shared by every page (≤ 20) and terms unique to each page (≤ 10). Per-page fetch failures are reported without failing the report. |
 | `download` | `url`, `filename?`, `max_bytes?`, `resume?` | JSON | SSRF-guarded download of a file (not a web page) into the server's download directory (`RUSH_SEARCH_DOWNLOAD_DIR`). Streams to a temporary `.part` file (renamed into place, never overwriting — collisions become `name-1.ext`, `name-2.ext`, …); `resume: true` continues an interrupted transfer from the `.part` file via HTTP Range. Enforces the size cap (`RUSH_SEARCH_MAX_DOWNLOAD_BYTES`), sanitizes the filename, and returns `url`, `filename`, absolute `path`, `bytes`, `sha256`, `content_type`. |
-| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. Scanned PDFs are OCR'd (first 3 pages) when `pdftoppm` + `tesseract` are installed. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
+| `read_doc` | `source`, `max_chars?`, `format?` | Markdown | Extracts text from a PDF or DOCX document. Accepts an http/https URL (SSRF-guarded) or a local file path inside `RUSH_SEARCH_DOC_SANDBOX_DIR`. PDF text is decoded font-aware (`ToUnicode` first, then Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`); scanned PDFs are OCR'd (first 3 pages) when `pdftoppm` + `tesseract` are installed. Returns `source`, `kind` (`pdf`/`docx`), `title`, `text`, `chars`, `tokens`, `truncated`. Not for HTML pages (use `fetch`) or binary download (use `download`). |
 | `paper_graph` | `identifier`, `direction?`, `limit?`, `format?` | JSON | Builds a citation graph (references/citations) for an academic work. OpenAlex is tried first; Crossref answers as the root source when OpenAlex cannot resolve it (by DOI or title text), and Semantic Scholar fills a references/citations side that comes back empty. Returns `root`, `references`, `citations`, `source` (`openalex`/`crossref`), `warnings`, `truncated`. |
 | `ask` | `query`, `max_results?` (1–5), `format?` | Markdown | Fetches a candidate pool of up to 3× `max_results` pages (at most 10), re-ranks them by query relevance (title matches outweigh content matches; Thai-aware tokenization), then summarizes the top `max_results` into a concise answer with source citations numbered in ranked order, via the configured agent backend (`RUSH_SEARCH_AGENT_BACKEND=api|claude-code|codex`). Requires an agent backend and an API key or CLI tool; for raw search results use `search` or `research`. |
 
@@ -456,12 +461,30 @@ validation — with no external network access:
 
 ## Search pipeline
 
-- Fan-out to the configured engines with bounded concurrency and a token-bucket
-  rate limiter (global + per-engine).
+- Fan-out to the configured engines with bounded concurrency (semaphore sized
+  by `RUSH_SEARCH_MAX_CONCURRENT_FETCH`, default 8) and a token-bucket
+  rate limiter (global + per-engine) acquired inside each engine task;
+  results are collected as engines finish (`FuturesUnordered`).
 - RRF fusion, near-duplicate removal, and category/domain/text/freshness
-  filtering.
-- Circuit breaker per engine; failed engines are skipped until their cooldown
-  expires, and fallback engines rescue empty result sets.
+  filtering. Deduplication merges results with identical normalised URLs
+  unconditionally; title similarity may only merge results when the
+  normalised host also matches (`www.` stripped), the titles are similar,
+  *and* the multisets of numeric title tokens match (no numbers on either
+  side passes) — so similar titles on different domains, or different
+  version numbers on the same host, are never collapsed. Decoy-like results
+  (title almost identical to the query, or an empty/short snippet) are
+  demoted (score × 0.1, re-sorted before truncation) instead of being
+  dropped, so an official page whose title matches the query exactly still
+  appears.
+- Circuit breaker per engine (held by the server's long-lived aggregator;
+  failure threshold default 3, cooldown default 300s; exactly one half-open
+  probe at a time); failed engines are skipped until their cooldown
+  expires, and fallback engines rescue empty result sets. If every
+  attempted engine fails, `search` returns an engine error naming the
+  failed engines (without entering rescue); if no engine may be attempted
+  because every circuit is open, it returns an "unavailable: circuit
+  breakers open" error. A partial failure with at least one successful
+  engine — even one returning zero results — stays `Ok`.
 
 ## Cache
 
@@ -526,7 +549,7 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.2` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.3` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
@@ -551,7 +574,6 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_AGENT_API_KEY` | *(unset)* | LLM API key used when `agent_backend=api`; also readable from keystore key `agent_api_key`. |
 | `RUSH_SEARCH_AGENT_MODEL` | `gpt-4o-mini` | LLM model used when `agent_backend=api`. |
 | `RUSH_SEARCH_AGENT_TIMEOUT_SECONDS` | `60` | Agent request timeout in seconds: LLM calls (`api`) and CLI backends (`claude-code`/`codex`, killed on timeout). |
-| `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for the `paper_graph` tool's citation lookups (primary source). |
 | `RUSH_SEARCH_CROSSREF_BASE_URL` | `https://api.crossref.org` | Base URL for Crossref REST API requests used by `paper_graph` when OpenAlex cannot resolve the root work (DOI lookup or title search). |
 | `RUSH_SEARCH_SEMANTICSCHOLAR_BASE_URL` | `https://api.semanticscholar.org/graph/v1` | Base URL for Semantic Scholar Graph API requests used by `paper_graph` to fill references/citations that OpenAlex returned empty. |
 | `RUSH_SEARCH_ADMIN_ENABLED` | `false` | When `true`, enables the loopback-only admin HTTP page. No authentication unless `RUSH_SEARCH_ADMIN_TOKEN` is set; accepts loopback addresses only. |
@@ -567,7 +589,8 @@ cannot be reached from the network without a proxy in front of it. Optionally,
 setting `RUSH_SEARCH_ADMIN_TOKEN` requires a matching `Authorization: Bearer`
 or `X-Admin-Token` header on every route except `GET /healthz` (including the
 dashboard); requests without a valid token get `401`. `/api/status` also
-reports live per-engine metrics (`successes`/`failures`/`last_error`).
+reports live per-engine metrics (`successes`/`failures`/`last_error`) plus the
+live circuit-breaker state (`circuit_state` and `consecutive_failures`).
 
 ### Enable
 
@@ -583,7 +606,7 @@ Then open `http://127.0.0.1:7878` in a browser.
 | Path | Method | Description |
 |------|--------|-------------|
 | `/` | GET | HTML dashboard with version, uptime, cache stats, and per-engine success/failure counters. |
-| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error}`. |
+| `/api/status` | GET | JSON: version, uptime_seconds, cache stats, and per-engine objects `{name, successes, failures, last_error, circuit_state, consecutive_failures}` (`last_error` is `null` until an engine fails; `circuit_state` is `closed`/`open`/`half_open` from the live aggregator). |
 | `/api/config` | GET | JSON: redacted configuration (no secrets/tokens/keys). |
 | `/healthz` | GET | Plain text `ok` with HTTP 200. Always open, even when a token is set. |
 
@@ -606,11 +629,17 @@ See the Architecture overview above for the full design.
 
 ## Known limitations
 
-- **S7 — synchronous cache behind a shared connection**: `rusqlite` is
-  synchronous with a single connection shared behind a `Mutex`. The async
-  cache wrappers run the blocking calls via `spawn_blocking`, but SQLite
-  access itself can still serialize under heavy concurrent load; a
-  dedicated connection pool is planned for a later phase.
+- **S7 — synchronous cache, split read/write connections**: `rusqlite` is
+  synchronous, so the async cache wrappers run the blocking calls via
+  `spawn_blocking` (`src/cache.rs`) and the async runtime is never blocked.
+  Writes still serialize on the single writer connection behind a `Mutex`,
+  but read-only paths (`get_page`, `get_search`, `search_pages_fts`,
+  `stats`) now run in parallel against a round-robin pool of read-only
+  connections (default 4, `RUSH_SEARCH_CACHE_READ_CONNECTIONS`, clamped to
+  `1..=16`) on the same WAL database (each reader sets
+  `PRAGMA busy_timeout` to 5000 ms), so reads no longer queue behind writes.
+  The remaining serialization point is concurrent writers, which are
+  intentionally kept on the one writer connection.
 - **DNS rebinding — pinned on HTTP paths, exempt in the browser path**:
   HTTP fetches resolve each hostname, validate *every* resolved IP
   fail-closed, and pin the request to a resolved IP per hop (300 s cache),
@@ -622,14 +651,32 @@ See the Architecture overview above for the full design.
   the host; `force_browser: true` forces the render per fetch call but
   falls back to the HTTP result when the browser is unavailable or fails.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
-  from PDF/DOCX files; scanned PDFs without a text layer are OCR'd
-  (first 3 pages) only when the external `pdftoppm` and `tesseract` tools
-  are installed, and otherwise return the usual "no extractable text" error. The
-  synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking`, and the
-  OCR subprocesses run via `tokio::process::Command` with `kill_on_drop(true)`
-  under a per-command timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default
-  30s) — on timeout the child is killed and reaped, so a hung OCR tool cannot
-  hang `read_doc`.
+  from PDF/DOCX files. PDF text decoding is font-aware: the current font is
+  tracked per page (`Tf`, with Resources inherited through the page tree and
+  reference/inline font dictionaries resolved), and each show-string is
+  decoded through its font — first the `ToUnicode` CMap when present
+  (`bfchar`/`bfrange` in both scalar and array destination forms, UTF-16BE
+  destinations including surrogate pairs, 1- or 2-byte codes from
+  `codespacerange` or inferred from font type), then CID-as-Unicode for
+  Type0 `Identity-H`/`Identity-V` fonts without one, then the built-in
+  `WinAnsiEncoding`/`MacRomanEncoding`/`StandardEncoding` tables with
+  `Encoding`/`Differences` overrides for simple fonts (glyph names
+  `/uniXXXX` repeated in groups of four hex digits, `/uXXXXXX`, single
+  characters, common AGL names, and letter+accent-suffix names such as
+  `/eacute`). Unmappable codes are dropped, control characters (except
+  tab/newline) are never emitted, and a document whose mapped text is empty
+  returns the usual "no extractable text" error so the OCR fallback below
+  applies. Not supported: embedded-font `cmap` tables (fonts without
+  `ToUnicode` cannot be decoded from their font programs), predefined CJK
+  CMaps other than the Identity forms above, `PDFDocEncoding`, glyph names
+  outside the listed forms, and vertical-writing text ordering. Scanned
+  PDFs without a text layer are OCR'd (first 3 pages) only when the external
+  `pdftoppm` and `tesseract` tools are installed, and otherwise return the
+  usual "no extractable text" error. The synchronous PDF/DOCX parsing runs
+  in `tokio::task::spawn_blocking`, and the OCR subprocesses run via
+  `tokio::process::Command` with `kill_on_drop(true)` under a per-command
+  timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default 30s) — on timeout
+  the child is killed and reaped, so a hung OCR tool cannot hang `read_doc`.
 - **Thai cache search is word-segmented**: contiguous Thai text is
   segmented into words at index time and queries are matched as ordered
   phrases, with a tone-insensitive loose fallback when a strict search

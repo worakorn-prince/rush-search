@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml"><img src="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.2.2-blue?style=flat-square" alt="Version v0.2.2">
+  <img src="https://img.shields.io/badge/version-v0.2.3-blue?style=flat-square" alt="Version v0.2.3">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform Windows, macOS, Linux">
   <img src="https://img.shields.io/badge/transport-MCP%20stdio-orange?style=flat-square" alt="Transport MCP stdio">
@@ -40,7 +40,7 @@
 
 ## 🧭 What it does
 
-- **Search** — 11 engines concurrently (web, reference, academic, code, news), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue.
+- **Search** — 11 engines concurrently (web, reference, academic, code, news), fused with Reciprocal Rank Fusion (RRF), deduplicated, filtered, and attributed per engine — with a per-engine circuit breaker and fallback-engine rescue. Deduplication is host-aware (same host + matching numeric title tokens) and decoy-like results are demoted rather than dropped; if every attempted engine fails, `search` returns an engine error naming them instead of an empty result.
 - **Fetch** — a single URL or a batch of up to 50 URLs behind an SSRF guard with DNS validation/pinning and manually validated redirects, capped streaming reads, reader-mode extraction, and SQLite caching (optional browser fallback for JavaScript pages, or `force_browser: true` per call).
 - **Research** — search, then fetch the full extracted content of the top results in one call.
 - **Ask** — fetch a candidate pool of up to 3× the requested pages, rank them by query relevance (title matches outweigh content matches, Thai-aware tokenization), then summarize the top pages into a concise answer with source citations, via an optional agent backend (`api|claude-code|codex`).
@@ -144,7 +144,7 @@ subcommand: `rush-search doctor` (exit code 1 only when a critical
 | `ping` | Connectivity check; returns `pong`, optional `echo`, and `uptime_ms`. |
 | `server_info` | Server identity: name and version. |
 | `engines` | List the 11 registered engines with their categories. |
-| `search` | Multi-engine search with RRF fusion, dedup, and category/domain/text/freshness filtering. |
+| `search` | Multi-engine search with RRF fusion, dedup, and category/domain/text/freshness filtering. If every attempted engine fails (or every circuit is open), returns an engine error naming them instead of an empty result. |
 | `fetch` | Fetch one URL: SSRF guard → cache → HTTP → reader-mode extraction → cache; `force_browser: true` prefers the browser render when enabled. |
 | `fetch_batch` | Fetch up to 50 URLs concurrently; per-URL content or error; `force_browser: true` applies per URL. |
 | `research` | Search + fetch the top pages' full content in one call (Markdown by default). |
@@ -152,7 +152,7 @@ subcommand: `rush-search doctor` (exit code 1 only when a critical
 | `extract_structured` | JSON-LD, Open Graph, Twitter Card, meta, canonical URL and microdata from an HTML page. |
 | `compare` | Fetch 2–10 URLs and compare size, Jaccard similarity, and shared/unique terms. |
 | `download` | SSRF-guarded download of a file into `RUSH_SEARCH_DOWNLOAD_DIR`, streamed to a `.part` file with size cap, no overwrites, and optional `resume: true` via HTTP Range. |
-| `read_doc` | Extract text from a PDF/DOCX via URL or a local file inside the sandbox dir; scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
+| `read_doc` | Extract text from a PDF/DOCX via URL or a local file inside the sandbox dir; PDF text is decoded font-aware (`ToUnicode` first, then Identity-H/V or WinAnsi/MacRoman/Standard + `Differences`); scanned PDFs are OCR'd when `pdftoppm` + `tesseract` are installed. |
 | `paper_graph` | Citation graph (references/citations) for a DOI/arXiv/OpenAlex ID or title text — OpenAlex primary, Crossref/Semantic Scholar fallbacks. |
 | `ask` | Rank fetched candidate pages by query relevance, then summarize the top ones with citations, via the configured agent backend. |
 
@@ -177,7 +177,7 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 > - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources; pass `force_browser: true` on a fetch call to render that page in the browser instead of the HTTP heuristic. (Plain HTTP fetches are stronger: every hostname is resolved, all of its IPs are validated fail-closed, and the request is pinned to a resolved IP for that hop.)
 > - **Admin page has no authentication by default** — it is loopback-only and disabled by default; do not expose it beyond loopback. Optionally set `RUSH_SEARCH_ADMIN_TOKEN`: every admin route except `GET /healthz` then requires an `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header.
 > - **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
-> - **PDF/DOCX extraction is basic** — the embedded text layer is read first; scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed. Synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking`, and the OCR subprocesses run under a per-command timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default 30s) with the child killed on timeout, so a hung OCR tool cannot hang `read_doc`.
+> - **PDF/DOCX extraction is basic** — the embedded text layer is read first and decoded font-aware (per-page `Tf` font tracking; `ToUnicode` CMap first, then CID-as-Unicode for `Identity-H`/`Identity-V`, then WinAnsi/MacRoman/Standard with `Differences` for simple fonts; embedded-font `cmap`, predefined CJK CMaps other than the Identity forms, and `PDFDocEncoding` are not supported — see [docs/design-and-limitations.md](docs/design-and-limitations.md#known-limitations)); scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed. Synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking`, and the OCR subprocesses run under a per-command timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default 30s) with the child killed on timeout, so a hung OCR tool cannot hang `read_doc`.
 > - **Thai cache search is word-segmented** — contiguous Thai text is segmented at index time and queries are matched as ordered phrases, with a tone-insensitive fallback when a query's tone marks are wrong.
 > - **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
 > - **Semantic Scholar and GDELT are keyless best-effort** — both are queried without API keys and may be rate-limited or throttled by their providers; expect occasional empty results or HTTP 429s from these two engines under load.
