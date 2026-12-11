@@ -5,7 +5,7 @@
 
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, engine_parse_error, unwrap_redirect_url};
+use crate::engines::base::{Engine, engine_parse_error, query_locale, unwrap_redirect_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
@@ -62,9 +62,14 @@ impl Engine for BingEngine {
     ) -> String {
         let encoded_query = urlencoding::encode(query);
         let count = max_results.clamp(1, 50);
+        let (cc, setlang) = if query_locale(query) == "th" {
+            ("th", "th")
+        } else {
+            ("us", "en")
+        };
         let url = format!(
-            "https://www.bing.com/search?q={}&count={}&cc=th&setlang=en",
-            encoded_query, count
+            "https://www.bing.com/search?q={}&count={}&cc={}&setlang={}",
+            encoded_query, count, cc, setlang
         );
         url
     }
@@ -296,7 +301,39 @@ mod tests {
         let url = engine.build_url("rust programming", 10, None);
         assert!(url.contains("rust+programming") || url.contains("rust%20programming"));
         assert!(url.contains("www.bing.com/search"));
-        assert!(url.contains("cc=th"));
+        assert!(url.contains("cc=us"));
+        assert!(url.contains("setlang=en"));
+        assert!(!url.contains("cc=th"));
+    }
+
+    #[test]
+    fn test_build_url_bing_locale_follows_query_language() {
+        let fetcher = test_fetcher();
+        let engine = BingEngine::new(fetcher);
+        fn cc_setlang(url: &str) -> (String, String) {
+            let parsed = url::Url::parse(url).expect("built URL parses");
+            let find = |wanted: &str| {
+                parsed
+                    .query_pairs()
+                    .find(|(key, _)| key == wanted)
+                    .map(|(_, value)| value.into_owned())
+                    .expect("locale param present")
+            };
+            (find("cc"), find("setlang"))
+        }
+
+        assert_eq!(
+            cc_setlang(&engine.build_url("rust programming", 10, None)),
+            ("us".to_string(), "en".to_string())
+        );
+        assert_eq!(
+            cc_setlang(&engine.build_url("ค้นหาภาษาไทย", 10, None)),
+            ("th".to_string(), "th".to_string())
+        );
+        assert_eq!(
+            cc_setlang(&engine.build_url("rust ภาษาไทย programming", 10, None)),
+            ("th".to_string(), "th".to_string())
+        );
     }
 
     #[test]

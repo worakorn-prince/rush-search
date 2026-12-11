@@ -211,6 +211,17 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Locale for language-specific engine defaults, chosen from the query:
+/// `"th"` when the query contains any Thai character, otherwise `"en"`.
+/// A mixed Thai/English query is therefore Thai, deterministically.
+pub fn query_locale(query: &str) -> &'static str {
+    if crate::thai::has_thai(query) {
+        "th"
+    } else {
+        "en"
+    }
+}
+
 /// Build the `Err` a parser returns when a payload cannot be read as its
 /// engine's response (TASK-061): names the engine plus a short cause so the
 /// aggregator records a per-engine failure instead of a silent empty success.
@@ -459,6 +470,15 @@ mod tests {
                 "expected ck/a fallback for {raw}, got {out}"
             );
         }
+    }
+
+    #[test]
+    fn test_query_locale_thai_english_and_mixed() {
+        assert_eq!(query_locale("ติดตั้งโปรแกรมรัสต์"), "th");
+        assert_eq!(query_locale("rust programming"), "en");
+        assert_eq!(query_locale("rust ภาษาไทย programming"), "th");
+        assert_eq!(query_locale(""), "en");
+        assert_eq!(query_locale("12345 !@#"), "en");
     }
 
     #[test]

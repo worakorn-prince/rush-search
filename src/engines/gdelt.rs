@@ -81,7 +81,7 @@ impl Engine for GdeltEngine {
     ) -> String {
         let maxrecords = max_results.clamp(1, 50);
         format!(
-            "https://api.gdeltproject.org/api/v2/doc/doc?query={}&mode=artlist&maxrecords={}&format=json&sort=datedesc",
+            "https://api.gdeltproject.org/api/v2/doc/doc?query={}&mode=artlist&maxrecords={}&format=json&sort=relevancetimesc",
             urlencoding::encode(query),
             maxrecords
         )
@@ -250,7 +250,16 @@ mod tests {
         assert!(url.contains("mode=artlist"), "url: {url}");
         assert!(url.contains("maxrecords=5"), "url: {url}");
         assert!(url.contains("format=json"), "url: {url}");
-        assert!(url.contains("sort=datedesc"), "url: {url}");
+        assert!(url.contains("sort=relevancetimesc"), "url: {url}");
+        let parsed = url::Url::parse(&url).expect("built URL parses");
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "sort")
+                .map(|(_, value)| value.into_owned()),
+            Some("relevancetimesc".to_string()),
+            "url: {url}"
+        );
 
         let special = engine.build_url("a&b=c d", 0, None);
         assert!(special.contains("query=a%26b%3Dc%20d"), "url: {special}");

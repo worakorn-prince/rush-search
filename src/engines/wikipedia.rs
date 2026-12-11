@@ -1,8 +1,9 @@
 //! Wikipedia search engine implementation.
-//! Uses the MediaWiki action API (`list=search`) at en.wikipedia.org.
+//! Uses the MediaWiki action API (`list=search`) at th.wikipedia.org for
+//! Thai queries and en.wikipedia.org otherwise.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult, engine_parse_error};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error, query_locale};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, Utc};
@@ -22,64 +23,12 @@ impl WikipediaEngine {
     pub fn new(fetcher: Arc<HttpFetcher>) -> Self {
         Self { fetcher }
     }
-}
 
-/// Collapse runs of whitespace into single spaces and trim the ends.
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Strip HTML tags from a MediaWiki snippet, keeping the text and entities.
-fn strip_markup(fragment: &str) -> String {
-    let document = Html::parse_fragment(fragment);
-    let text = document.root_element().text().collect::<String>();
-    collapse_whitespace(&text)
-}
-
-/// Parse an RFC 3339 timestamp into UTC.
-fn parse_rfc3339(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-/// Build the canonical article URL for a page title.
-fn article_url(title: &str) -> String {
-    let slug = title.replace(' ', "_");
-    format!(
-        "https://en.wikipedia.org/wiki/{}",
-        urlencoding::encode(&slug)
-    )
-}
-
-impl Engine for WikipediaEngine {
-    fn name(&self) -> &str {
-        "wikipedia"
-    }
-
-    fn categories(&self) -> Vec<SearchCategory> {
-        vec![SearchCategory::Reference]
-    }
-
-    fn description(&self) -> &str {
-        "Wikipedia article search (MediaWiki API)"
-    }
-
-    fn build_url(
+    fn parse_with_locale(
         &self,
-        query: &str,
-        max_results: usize,
-        _filters: Option<&SearchFilters>,
-    ) -> String {
-        let limit = max_results.clamp(1, 50);
-        format!(
-            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit={}&srprop=snippet|timestamp",
-            urlencoding::encode(query),
-            limit
-        )
-    }
-
-    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        payload: &str,
+        locale: &str,
+    ) -> Result<Vec<SearchResult>, AppError> {
         // Ok(empty) only for a well-formed `query.search` array with no
         // entries; malformed JSON or a missing/non-array `query.search`
         // (including MediaWiki error envelopes) is Err.
@@ -114,7 +63,7 @@ impl Engine for WikipediaEngine {
                 .and_then(parse_rfc3339);
 
             results.push(SearchResult {
-                url: article_url(&title),
+                url: article_url_for_locale(&title, locale),
                 title,
                 snippet,
                 engine: self.name().to_string(),
@@ -126,6 +75,67 @@ impl Engine for WikipediaEngine {
 
         Ok(results)
     }
+}
+
+/// Collapse runs of whitespace into single spaces and trim the ends.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strip HTML tags from a MediaWiki snippet, keeping the text and entities.
+fn strip_markup(fragment: &str) -> String {
+    let document = Html::parse_fragment(fragment);
+    let text = document.root_element().text().collect::<String>();
+    collapse_whitespace(&text)
+}
+
+/// Parse an RFC 3339 timestamp into UTC.
+fn parse_rfc3339(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Build the canonical article URL for a page title on `locale`'s host.
+fn article_url_for_locale(title: &str, locale: &str) -> String {
+    let slug = title.replace(' ', "_");
+    format!(
+        "https://{locale}.wikipedia.org/wiki/{}",
+        urlencoding::encode(&slug)
+    )
+}
+
+impl Engine for WikipediaEngine {
+    fn name(&self) -> &str {
+        "wikipedia"
+    }
+
+    fn categories(&self) -> Vec<SearchCategory> {
+        vec![SearchCategory::Reference]
+    }
+
+    fn description(&self) -> &str {
+        "Wikipedia article search (MediaWiki API)"
+    }
+
+    fn build_url(
+        &self,
+        query: &str,
+        max_results: usize,
+        _filters: Option<&SearchFilters>,
+    ) -> String {
+        let limit = max_results.clamp(1, 50);
+        let locale = query_locale(query);
+        format!(
+            "https://{locale}.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&format=json&srlimit={}&srprop=snippet|timestamp",
+            urlencoding::encode(query),
+            limit
+        )
+    }
+
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        self.parse_with_locale(payload, "en")
+    }
 
     fn search<'a>(
         &'a self,
@@ -136,7 +146,7 @@ impl Engine for WikipediaEngine {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
             let response = self.fetcher.fetch_engine_text(&url).await?;
-            let mut results = self.parse(&response)?;
+            let mut results = self.parse_with_locale(&response, query_locale(query))?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -234,6 +244,47 @@ mod tests {
         assert!(url.contains("format=json"));
         assert!(url.contains("srlimit=5"));
         assert!(url.contains("srprop=snippet|timestamp"));
+    }
+
+    #[test]
+    fn test_build_url_wikipedia_thai_and_mixed_queries_use_th_host() {
+        let engine = test_engine();
+        for query in ["ภาษาไทย", "rust ภาษาไทย programming"] {
+            let url = engine.build_url(query, 5, None);
+            assert!(
+                url.contains("th.wikipedia.org/w/api.php"),
+                "thai/mixed query {query:?} must use th host: {url}"
+            );
+            assert!(
+                !url.contains("en.wikipedia.org"),
+                "thai/mixed query {query:?} must not use en host: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_with_locale_thai_search_result_urls_use_th_host() {
+        let engine = test_engine();
+        let payload = "{\"query\":{\"search\":[{\"title\":\"ภาษาไทย\",\"snippet\":\"บทความไทย\",\"timestamp\":\"2024-01-15T09:30:00Z\"}]}}";
+        let thai_locale = query_locale("ค้นหาภาษาไทย");
+        let results = engine
+            .parse_with_locale(payload, thai_locale)
+            .expect("structurally valid payload parses");
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].url.starts_with("https://th.wikipedia.org/wiki/"),
+            "thai search result url must use th host: {}",
+            results[0].url
+        );
+
+        let english_results = engine.parse(payload).expect("trait parse still parses");
+        assert!(
+            english_results[0]
+                .url
+                .starts_with("https://en.wikipedia.org/wiki/"),
+            "trait parse default must stay english: {}",
+            english_results[0].url
+        );
     }
 
     #[test]

@@ -105,7 +105,7 @@ impl Engine for GitHubEngine {
             None => query.to_string(),
         };
         format!(
-            "https://api.github.com/search/repositories?q={}&per_page={}&sort=stars&order=desc",
+            "https://api.github.com/search/repositories?q={}&per_page={}",
             urlencoding::encode(&effective_query),
             per_page
         )
@@ -267,8 +267,13 @@ mod tests {
         assert!(url.contains("https://api.github.com/search/repositories"));
         assert!(url.contains("q=rust%20programming"));
         assert!(url.contains("per_page=5"));
-        assert!(url.contains("sort=stars"));
-        assert!(url.contains("order=desc"));
+        let parsed = url::Url::parse(&url).expect("built URL parses");
+        assert!(
+            parsed
+                .query_pairs()
+                .all(|(key, _)| key != "sort" && key != "order"),
+            "must omit sort/order so API default best match applies: {url}"
+        );
     }
 
     #[test]
@@ -317,6 +322,13 @@ mod tests {
             assert!(
                 diff == days || diff == days + 1,
                 "{label}: cutoff {date} diff {diff} != {days}"
+            );
+            let parsed_fresh = url::Url::parse(&url).expect("built URL parses");
+            assert!(
+                parsed_fresh
+                    .query_pairs()
+                    .all(|(key, _)| key != "sort" && key != "order"),
+                "{label}: freshness URL must still omit sort/order: {url}"
             );
         }
     }

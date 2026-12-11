@@ -143,6 +143,19 @@ In pipeline terms:
   are peeled, and a peeled target is accepted only when it parses as
   `http`/`https`; otherwise the absolute, normalised wrapper URL is
   kept. Other engines pass direct hrefs through unchanged.
+- **Query-language defaults and relevance ordering** (`query_locale` in
+  `src/engines/base.rs`): the locale is deterministic from the query — `"th"`
+  when the query contains any Thai character (a mixed Thai/English query is
+  therefore Thai), otherwise `"en"`. Wikipedia searches
+  `th.wikipedia.org` for Thai queries and `en.wikipedia.org` otherwise, and
+  its result `/wiki/<title>` URLs use the same host as the API that was
+  actually queried. DuckDuckGo sends `kl=th-th` for Thai queries and
+  `kl=us-en` otherwise; Bing sends `cc=th&setlang=th` for Thai queries and
+  `cc=us&setlang=en` otherwise. Engines without a language parameter do not
+  use this helper. GitHub omits `sort`/`order` so the API default best-match
+  ordering applies (its `q`/`per_page` and the `created:>=…` freshness
+  qualifier are unchanged), and GDELT uses `sort=relevancetimesc` instead of
+  date-descending order; PubMed already requested `sort=relevance`.
 
 ## Fetch pipeline
 

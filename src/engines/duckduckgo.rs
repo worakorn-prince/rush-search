@@ -5,7 +5,7 @@
 
 use crate::categories::{SearchCategory, SearchFilters, freshness_df_value};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, engine_parse_error, unwrap_redirect_url};
+use crate::engines::base::{Engine, engine_parse_error, query_locale, unwrap_redirect_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
@@ -56,9 +56,15 @@ impl Engine for DuckDuckGoEngine {
         filters: Option<&SearchFilters>,
     ) -> String {
         let encoded_query = urlencoding::encode(query);
+        let kl = if query_locale(query) == "th" {
+            "th-th"
+        } else {
+            "us-en"
+        };
         format!(
-            "https://html.duckduckgo.com/html/?q={}&kl=us-en&df={}",
+            "https://html.duckduckgo.com/html/?q={}&kl={}&df={}",
             encoded_query,
+            kl,
             freshness_df_value(filters)
         )
     }
@@ -320,6 +326,33 @@ mod tests {
                 Some("us-en")
             );
         }
+    }
+
+    #[test]
+    fn test_build_url_duckduckgo_kl_follows_query_language() {
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        fn kl_param(url: &str) -> String {
+            let parsed = url::Url::parse(url).expect("built URL parses");
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "kl")
+                .map(|(_, value)| value.into_owned())
+                .expect("kl param present")
+        }
+
+        assert_eq!(
+            kl_param(&engine.build_url("rust programming", 10, None)),
+            "us-en"
+        );
+        assert_eq!(
+            kl_param(&engine.build_url("ค้นหาภาษาไทย", 10, None)),
+            "th-th"
+        );
+        assert_eq!(
+            kl_param(&engine.build_url("rust ภาษาไทย programming", 10, None)),
+            "th-th"
+        );
     }
 
     #[test]
