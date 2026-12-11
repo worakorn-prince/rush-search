@@ -338,16 +338,15 @@ impl Fetcher {
 
     /// Raw HTTP fetch returning body bytes and content-type.
     ///
-    /// The download is capped at `max_body_bytes` so a hostile server cannot
-    /// stream an unbounded body into memory. Bytes (not decoded text) are
-    /// returned so image bodies can be inspected by header before decoding.
+    /// The download is capped at `max_response_bytes` (default 5 MiB) so a
+    /// hostile server cannot stream an unbounded body into memory. This cap
+    /// is independent of `max_content_chars`: the decoded content is still
+    /// truncated to that many characters afterwards. Bytes (not decoded
+    /// text) are returned so image bodies can be inspected by header before
+    /// decoding.
     async fn fetch_raw(&self, url: &str) -> Result<(Vec<u8>, String), AppError> {
-        let max_body_bytes = self
-            .config
-            .safety
-            .max_content_chars
-            .saturating_mul(8)
-            .max(64 * 1024);
+        let max_body_bytes =
+            usize::try_from(self.config.safety.max_response_bytes).unwrap_or(usize::MAX);
         let (bytes, content_type) = self
             .http_fetcher
             .fetch_bytes_with_type(url, max_body_bytes)
@@ -795,7 +794,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_rejects_oversized_body() {
-        let config = test_config();
+        let mut config = test_config();
+        config.safety.max_response_bytes = 100_000;
         let temp_dir = TempDir::new().unwrap();
         let mut cache_config = config.clone();
         cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
@@ -803,7 +803,7 @@ mod tests {
 
         let fetcher = Fetcher::new(&config, cache).unwrap();
 
-        // max_content_chars = 10000 -> body cap = max(10000 * 8, 64 KiB) = 80 KB
+        // Body (200 KB) exceeds the configured max_response_bytes cap.
         let big = "x".repeat(200_000);
         let url = spawn_test_server(&big, "text/plain");
 
@@ -812,6 +812,56 @@ mod tests {
         match result.err().unwrap() {
             AppError::FetchError(msg) => {
                 assert!(msg.contains("too large"), "got: {msg}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_accepts_body_over_old_formula_under_new_cap() {
+        // Default config: max_content_chars = 100_000, so the old byte cap
+        // was 100_000 * 8 = 800_000 bytes. A 900 KB body is larger than
+        // that but well under the new 5 MiB max_response_bytes default, so
+        // the fetch must succeed and truncate to max_content_chars.
+        let mut config = test_config();
+        config.safety.max_content_chars = 100_000;
+        assert_eq!(config.safety.max_response_bytes, 5_242_880);
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+
+        let body = "x".repeat(900_000);
+        let url = spawn_test_server(&body, "text/plain");
+
+        let page = fetcher.fetch(&url).await.unwrap();
+        assert_eq!(page.content.chars().count(), 100_000);
+        assert!(page.content.chars().all(|c| c == 'x'));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_rejects_body_over_default_response_cap() {
+        // Default 5 MiB cap: a body just over 5 MiB must be rejected with a
+        // clear error even though truncation could have handled it.
+        let config = test_config();
+        let temp_dir = TempDir::new().unwrap();
+        let mut cache_config = config.clone();
+        cache_config.cache.cache_dir = temp_dir.path().to_path_buf();
+        let cache = Arc::new(Cache::new(&cache_config).unwrap());
+
+        let fetcher = Fetcher::new(&config, cache).unwrap();
+
+        let body = "x".repeat(5_242_880 + 1);
+        let url = spawn_test_server(&body, "text/plain");
+
+        let result = fetcher.fetch(&url).await;
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::FetchError(msg) => {
+                assert!(msg.contains("too large"), "got: {msg}");
+                assert!(msg.contains("5242880"), "got: {msg}");
             }
             other => panic!("expected FetchError, got {other:?}"),
         }

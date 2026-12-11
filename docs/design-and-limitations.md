@@ -59,7 +59,16 @@ In pipeline terms:
   recorded as soon as each engine finishes rather than in spawn order; the
   rescue path uses the same bounded fan-out.
 - RRF fusion, near-duplicate removal, and category/domain/text/freshness
-  filtering.
+  filtering. Deduplication merges results with identical normalised URLs
+  unconditionally; title similarity may only merge results when the
+  normalised host also matches (`www.` stripped), the titles are similar
+  (Jaro-Winkler ≥ threshold), *and* the multisets of numeric title tokens
+  match (no numbers on either side passes) — so similar titles on
+  different domains, or different version numbers on the same host, are
+  never collapsed. Decoy-like results (title almost identical to the
+  query, or an empty/short snippet) are demoted (score × 0.1, re-sorted
+  before truncation) instead of being dropped, so an official page whose
+  title matches the query exactly still appears.
 - Circuit breaker per engine, held by the server's single long-lived
   aggregator so its state (and the rate limiter's) persists across requests:
   after `health.engine_failure_threshold` consecutive failures (default 3,
@@ -70,7 +79,12 @@ In pipeline terms:
   parallel request claims the half-open probe slot — every other concurrent
   request is refused for that engine until the probe records a success
   (circuit closes) or a failure (circuit re-opens). Fallback engines rescue
-  empty result sets.
+  empty result sets. If every attempted engine fails, `search` returns an
+  engine error naming the failed engines (without entering rescue); if no
+  engine may be attempted because every circuit is open, it returns an
+  "unavailable: circuit breakers open" error. A partial failure with at
+  least one successful engine — even one returning zero results — stays
+  `Ok`, and results filtered down to empty still go through rescue.
 
 ## Fetch pipeline
 
@@ -102,9 +116,11 @@ In pipeline terms:
   are streamed chunk-by-chunk and aborted the moment they exceed a byte
   ceiling, instead of being buffered whole. `fetch_text` caps at
   `max_content_chars × 4` bytes (minimum 1 MiB); the raw page fetch behind
-  `fetch`/`fetch_batch` caps at `max_content_chars × 8` bytes (minimum
-  64 KiB, `src/fetcher.rs`); `fetch_bytes`/`fetch_text_with_type` use the
-  caller-supplied cap.
+  `fetch`/`fetch_batch` caps at `max_response_bytes` bytes (default
+  5 MiB / `5242880`, env `RUSH_SEARCH_MAX_RESPONSE_BYTES`, clamped to at
+  least 64 KiB — independent of `max_content_chars`, which still truncates
+  the decoded content afterwards); `fetch_bytes`/`fetch_text_with_type`
+  use the caller-supplied cap.
 - **Browser fallback** (`src/browser.rs`, off by default): when enabled and
   a Chromium-compatible browser is found, JavaScript pages are rendered by
   launching the external browser — automatically for HTML that extracts to

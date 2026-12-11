@@ -30,7 +30,15 @@ pub fn normalize_for_dedup(url: &str) -> String {
 }
 
 /// Check if two search results are near-duplicates.
-/// Uses title similarity (Jaro-Winkler >= threshold) AND normalised URL equality.
+///
+/// Identical normalised URLs are always duplicates. Title similarity may
+/// only merge results when **all** of the following hold (an AND gate, so a
+/// similar title on a different host — or a different version number — is
+/// never collapsed on title alone):
+/// - the normalised hosts are equal (with any `www.` prefix stripped),
+/// - the titles are similar (Jaro-Winkler >= threshold),
+/// - the multisets of numeric tokens in the titles are equal (no numbers
+///   on either side passes this condition).
 pub fn is_near_duplicate(a: &SearchResult, b: &SearchResult, threshold: f64) -> bool {
     // Quick check: identical normalised URLs are definitely duplicates
     let norm_a = normalize_for_dedup(&a.url);
@@ -44,9 +52,63 @@ pub fn is_near_duplicate(a: &SearchResult, b: &SearchResult, threshold: f64) -> 
         return false;
     }
 
-    // Title-based fuzzy match
+    // Title-based fuzzy matching is only allowed on the same normalised
+    // host: never merge results from different domains because their
+    // titles happen to look alike.
+    match (normalized_host(&a.url), normalized_host(&b.url)) {
+        (Some(host_a), Some(host_b)) if host_a == host_b => {}
+        _ => return false,
+    }
+
+    // Titles must be similar enough...
     let sim = title_similarity(&a.title, &b.title);
-    sim >= threshold
+    if sim < threshold {
+        return false;
+    }
+
+    // ...and carry the same numbers (e.g. version numbers), so "Rust 1.80"
+    // and "Rust 1.81" on the same host are not merged either.
+    numeric_tokens(&a.title) == numeric_tokens(&b.title)
+}
+
+/// Host of `url` after dedup normalisation (tracking params stripped, `www.`
+/// prefix removed), lowercased. `None` when the URL has no parseable host.
+fn normalized_host(url: &str) -> Option<String> {
+    let normalized = normalize_for_dedup(url);
+    let parsed = url::Url::parse(&normalized).ok()?;
+    let host = parsed.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    Some(host.to_ascii_lowercase())
+}
+
+/// Multiset of numeric tokens in `title`, as sorted normalised digit runs
+/// (leading zeros stripped, so "01" and "1" are the same token). Titles with
+/// no numbers yield an empty vec, which compares equal to another empty vec.
+fn numeric_tokens(title: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(normalize_digit_run(&current));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(normalize_digit_run(&current));
+    }
+    tokens.sort();
+    tokens
+}
+
+fn normalize_digit_run(run: &str) -> String {
+    let trimmed = run.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Jaro-Winkler similarity implementation (no external dependency).
@@ -227,6 +289,101 @@ mod tests {
         let a = make_result("ddg", 0, "Rust Programming", "https://example.com/a");
         let b = make_result("bing", 0, "Python Tutorial", "https://example.com/b");
         assert!(!is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_is_near_duplicate_different_host_and_version_not_duplicate() {
+        let a = make_result(
+            "ddg",
+            0,
+            "Rust 1.80 release notes",
+            "https://blog.example-a.com/rust-180",
+        );
+        let b = make_result(
+            "bing",
+            0,
+            "Rust 1.81 release notes",
+            "https://blog.example-b.com/rust-181",
+        );
+        assert!(!is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_is_near_duplicate_same_host_different_version_not_duplicate() {
+        let a = make_result(
+            "ddg",
+            0,
+            "Rust 1.80 release notes",
+            "https://example.com/rust-180",
+        );
+        let b = make_result(
+            "bing",
+            0,
+            "Rust 1.81 release notes",
+            "https://example.com/rust-181",
+        );
+        assert!(!is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_is_near_duplicate_same_host_same_version_numbers_duplicate() {
+        let a = make_result("ddg", 0, "Rust 1.80 release notes", "https://example.com/a");
+        let b = make_result(
+            "bing",
+            0,
+            "Rust 1.80 release notes",
+            "https://www.example.com/b",
+        );
+        assert!(is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_is_near_duplicate_similar_title_different_host_not_duplicate() {
+        let a = make_result(
+            "ddg",
+            0,
+            "Rust Programming Language",
+            "https://example-a.com/a",
+        );
+        let b = make_result(
+            "bing",
+            0,
+            "Rust Programming Lang",
+            "https://example-b.com/b",
+        );
+        assert!(!is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_is_near_duplicate_similar_title_same_host_duplicate() {
+        let a = make_result(
+            "ddg",
+            0,
+            "Rust Programming Language",
+            "https://example.com/a",
+        );
+        let b = make_result("bing", 0, "Rust Programming Lang", "https://example.com/b");
+        assert!(is_near_duplicate(&a, &b, 0.85));
+    }
+
+    #[test]
+    fn test_numeric_tokens_multiset_and_leading_zeros() {
+        assert_eq!(
+            numeric_tokens("Rust 1.80 vs 1.81 and 01"),
+            vec![
+                "1".to_string(),
+                "1".to_string(),
+                "1".to_string(),
+                "80".to_string(),
+                "81".to_string()
+            ]
+        );
+        assert!(numeric_tokens("No numbers here").is_empty());
+        assert_eq!(numeric_tokens("a 2024 b 2024"), numeric_tokens("2024 2024"));
+        assert_ne!(
+            numeric_tokens("Guide 2024 2024"),
+            numeric_tokens("Guide 2024")
+        );
     }
 
     #[test]

@@ -56,6 +56,7 @@ two differ.
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |
+| `RUSH_SEARCH_MAX_RESPONSE_BYTES` | `5242880` | Maximum response-body bytes accepted for a fetched page before decoding (5 MiB, clamped to at least `65536`). Independent of `RUSH_SEARCH_MAX_CONTENT_CHARS`, which still truncates the decoded content. |
 | `RUSH_SEARCH_DOWNLOAD_DIR` | `./downloads` | Directory the `download` tool writes into (created on demand). |
 | `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
 | `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |
@@ -120,6 +121,15 @@ two differ.
   reports per-engine `successes`/`failures`/`last_error` counters plus the
   live circuit-breaker state (`circuit_state` and `consecutive_failures`)
   — see [Admin page](design-and-limitations.md#admin-page).
+- **Search quality & failure behaviour**: deduplication only merges
+  results whose normalised URL matches, or whose normalised host matches
+  (`www.` stripped) *and* whose titles are similar *and* whose numeric
+  title tokens match as a multiset; decoy-like results (title matching the
+  query almost exactly, or an empty/short snippet) are demoted
+  (score × 0.1) rather than removed. If every attempted engine fails, or
+  every circuit breaker is open, `search` returns an engine error naming
+  the failed/unavailable engines instead of an empty result, so "system
+  down" is distinguishable from "no results".
 - **Paper graph**: `paper_graph` looks up citations on OpenAlex first
   (base URL `RUSH_SEARCH_OPENALEX_BASE_URL`, default
   `https://api.openalex.org`). When OpenAlex cannot resolve the root work,

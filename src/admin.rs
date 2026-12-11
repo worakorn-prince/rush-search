@@ -1282,8 +1282,11 @@ mod tests {
             Arc::clone(&stats),
         ));
 
-        let results = aggregator.search("test query").await.unwrap();
-        assert!(results.is_empty());
+        // The only engine fails, so the search itself now errors
+        // (all-engines-failed) instead of returning Ok(empty); the
+        // failure is still recorded for the status report below.
+        let results = aggregator.search("test query").await;
+        assert!(results.is_err());
 
         let mut state = test_state();
         state.engine_stats = Arc::clone(&stats);

@@ -437,7 +437,7 @@ validation — with no external network access:
   ceiling (`collect_capped`) instead of being buffered whole — `fetch_text`
   aborts past `max_content_chars × 4` bytes (minimum 1 MiB), and the raw
   page fetch behind `fetch`/`fetch_batch` aborts past
-  `max_content_chars × 8` bytes (minimum 64 KiB).
+  `max_response_bytes` bytes (default 5 MiB, minimum 64 KiB).
 - **Browser fallback** (`src/browser.rs`, off by default): when enabled and
   a Chromium-compatible browser is found, JavaScript pages are rendered by
   launching the external browser — automatically for HTML extracting to
@@ -530,6 +530,7 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
+| `RUSH_SEARCH_MAX_RESPONSE_BYTES` | `5242880` | Maximum response-body bytes accepted for a fetched page (5 MiB, clamped to at least 64 KiB). |
 | `RUSH_SEARCH_DOWNLOAD_DIR` | `./downloads` | Directory the `download` tool writes into (created on demand). |
 | `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
 | `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |

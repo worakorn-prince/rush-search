@@ -68,6 +68,18 @@ impl Default for AggregatorOptions {
     }
 }
 
+/// Outcome of one fan-out pass: the successful engines' (non-empty)
+/// results plus enough bookkeeping to tell a partial failure apart from
+/// every attempted engine failing.
+#[derive(Debug)]
+struct FanOutOutcome {
+    results: Vec<(String, Vec<SearchResult>)>,
+    /// Engines that responded successfully, including empty result sets.
+    succeeded: usize,
+    /// Names of engines that failed, in spawn order.
+    failed_names: Vec<String>,
+}
+
 /// Maximum length, in characters, of the most recent engine error kept in
 /// [`EngineStats`].
 const MAX_LAST_ERROR_CHARS: usize = 200;
@@ -264,6 +276,14 @@ impl Aggregator {
     /// The circuit breakers and rate limiter live on this (long-lived)
     /// aggregator and therefore persist across requests; `options` only
     /// governs this single call.
+    ///
+    /// If every attempted engine fails, or no engine may be attempted
+    /// because every circuit breaker is open, this returns an
+    /// [`AppError::EngineError`] naming the failed/unavailable engines
+    /// instead of an empty `Ok`, so callers can tell "system down" apart
+    /// from "no results". A partial failure with at least one successful
+    /// engine (even one returning zero results) stays `Ok`, and results
+    /// filtered down to empty still go through rescue as before.
     pub async fn search_with_options(
         &self,
         query: &str,
@@ -273,6 +293,7 @@ impl Aggregator {
         //    Purely async: each `can_attempt` is awaited in turn — no
         //    blocking executor inside the async runtime.
         let mut engines_to_query: Vec<Arc<dyn Engine>> = Vec::new();
+        let mut skipped_names: Vec<String> = Vec::new();
         for engine in self.registry.iter() {
             let allowed = match self.circuit_breakers.get(engine.name()) {
                 Some(breaker) => breaker.can_attempt().await,
@@ -280,14 +301,47 @@ impl Aggregator {
             };
             if allowed {
                 engines_to_query.push(Arc::clone(engine));
+            } else {
+                skipped_names.push(engine.name().to_string());
             }
         }
 
-        let primary_results = self
+        if engines_to_query.is_empty() {
+            let message = if skipped_names.is_empty() {
+                "no search engines available: engine registry is empty".to_string()
+            } else {
+                format!(
+                    "all search engines unavailable: circuit breakers open for {}",
+                    skipped_names.join(", ")
+                )
+            };
+            return Err(AppError::EngineError {
+                engine: "all engines".to_string(),
+                message,
+            });
+        }
+
+        let outcome = self
             .fan_out_and_collect(query, &engines_to_query, options)
             .await?;
 
+        // Every attempted engine failed: surface a named error instead of
+        // an empty Ok, and do not enter rescue (nothing succeeded to fall
+        // back from). Partial success — even with empty results from the
+        // successful engines — continues through the pipeline below.
+        if outcome.succeeded == 0 && !outcome.failed_names.is_empty() {
+            return Err(AppError::EngineError {
+                engine: "all engines".to_string(),
+                message: format!(
+                    "all {} attempted search engines failed: {}",
+                    outcome.failed_names.len(),
+                    outcome.failed_names.join(", ")
+                ),
+            });
+        }
+
         // 2. Apply RRF fusion
+        let primary_results = outcome.results;
         let mut fused = Self::apply_rrf(primary_results, options.rrf_k);
 
         // 3. Deduplicate
@@ -334,12 +388,18 @@ impl Aggregator {
     }
 
     /// Fan-out to engines and collect results, updating circuit breakers.
+    ///
+    /// The outcome distinguishes "at least one engine succeeded (possibly
+    /// with zero results)" from "every attempted engine failed", which the
+    /// primary path needs to decide between `Ok` and an all-engines-failed
+    /// error. Successful-but-empty engines count as successes but
+    /// contribute no entries to `results`, as before.
     async fn fan_out_and_collect(
         &self,
         query: &str,
         engines: &[Arc<dyn Engine>],
         options: &AggregatorOptions,
-    ) -> Result<Vec<(String, Vec<SearchResult>)>, AppError> {
+    ) -> Result<FanOutOutcome, AppError> {
         let filters = options.filters.as_ref();
         let max_results = options.max_results;
         let concurrency_limit = options.concurrency_limit.max(1);
@@ -394,9 +454,12 @@ impl Aggregator {
         }
 
         let mut ok_results: Vec<(usize, String, Vec<SearchResult>)> = Vec::new();
+        let mut failures: Vec<(usize, String)> = Vec::new();
+        let mut succeeded: usize = 0;
         while let Some((index, name, result, cb)) = futures.next().await {
             match result {
                 Ok(results) => {
+                    succeeded += 1;
                     self.engine_stats.record_success(&name);
                     if let Some(cb) = cb {
                         cb.record_success().await;
@@ -410,15 +473,21 @@ impl Aggregator {
                     if let Some(cb) = cb {
                         cb.record_failure().await;
                     }
+                    failures.push((index, name));
                 }
             }
         }
 
         ok_results.sort_by_key(|(index, _, _)| *index);
-        Ok(ok_results
-            .into_iter()
-            .map(|(_, name, results)| (name, results))
-            .collect())
+        failures.sort_by_key(|(index, _)| *index);
+        Ok(FanOutOutcome {
+            results: ok_results
+                .into_iter()
+                .map(|(_, name, results)| (name, results))
+                .collect(),
+            succeeded,
+            failed_names: failures.into_iter().map(|(_, name)| name).collect(),
+        })
     }
 
     /// Reciprocal Rank Fusion (RRF) to merge results from multiple engines.
@@ -532,37 +601,73 @@ impl Aggregator {
             .collect()
     }
 
-    /// Detect and remove decoy results:
-    /// - Results with empty or near-empty snippets
-    /// - Results where title is excessively similar to the query (exact match or near-exact)
+    /// Detect decoy-like results and **demote** them instead of removing
+    /// them:
+    /// - Results with empty or near-empty snippets (trimmed length < 20 bytes)
+    /// - Results where title is excessively similar to the query (exact
+    ///   match or near-exact), or contains the query as a substring in a
+    ///   very short title
+    ///
+    /// Demoted results keep their relative order within their group but
+    /// have their score multiplied by 0.1, after which the list is
+    /// re-sorted (and ranks reassigned) before `max_results` truncation.
+    /// `SearchResult` carries no fused score, so a monotone proxy of the
+    /// RRF score — `1 / (60 + rank)` — is scaled; within either group the
+    /// factor cancels out, preserving the group's relative order. Nothing
+    /// is dropped here, so an official page whose title matches the query
+    /// exactly (e.g. "Rust" from rust-lang.org) survives the pipeline.
     pub fn detect_decoy(results: Vec<SearchResult>, query: &str) -> Vec<SearchResult> {
         let query_lower = query.to_lowercase();
 
-        results
+        let mut scored: Vec<(f64, usize, SearchResult)> = results
             .into_iter()
-            .filter(|r| {
-                // Reject if snippet is empty or very short (< 20 chars after trimming)
-                let snippet = r.snippet.trim();
-                if snippet.is_empty() || snippet.len() < 20 {
-                    return false;
-                }
+            .enumerate()
+            .map(|(index, result)| {
+                let base_score = 1.0 / (60.0 + result.rank.max(1) as f64);
+                let score = if Self::is_decoy_like(&result, &query_lower) {
+                    base_score * 0.1
+                } else {
+                    base_score
+                };
+                (score, index, result)
+            })
+            .collect();
 
-                // Reject if title is nearly identical to query (decoy pages often do this)
-                let title_lower = r.title.to_lowercase();
-                let title_sim = title_similarity(&title_lower, &query_lower);
-                if title_sim > 0.95 {
-                    return false;
-                }
+        // Stable order by demoted score; original index breaks ties so
+        // equal-ranked results keep their incoming relative order.
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
 
-                // Also reject if title contains query as exact substring AND is very short
-                if title_lower.contains(&query_lower) && title_lower.len() < query_lower.len() + 10
-                {
-                    return false;
-                }
-
-                true
+        scored
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, _, mut result))| {
+                result.rank = i + 1;
+                result
             })
             .collect()
+    }
+
+    /// Whether `result` matches a historical decoy condition for the
+    /// already-lowercased `query_lower`. Used only to decide demotion.
+    fn is_decoy_like(result: &SearchResult, query_lower: &str) -> bool {
+        // Empty or very short snippet (byte length after trimming, as before)
+        let snippet = result.snippet.trim();
+        if snippet.is_empty() || snippet.len() < 20 {
+            return true;
+        }
+
+        let title_lower = result.title.to_lowercase();
+        // Title nearly identical to the query (decoy pages often do this)
+        if title_similarity(&title_lower, query_lower) > 0.95 {
+            return true;
+        }
+
+        // Title contains the query as an exact substring AND is very short
+        title_lower.contains(query_lower) && title_lower.len() < query_lower.len() + 10
     }
 
     /// Rescue: if primary results are empty, try fallback engines not yet queried.
@@ -598,12 +703,17 @@ impl Aggregator {
             return Ok(Vec::new());
         }
 
-        let rescue_results = self
+        let outcome = self
             .fan_out_and_collect(query, &fallback_engines, options)
             .await?;
 
-        // Flatten and return
-        Ok(rescue_results
+        // Flatten and return. Rescue keeps its historical semantics:
+        // failed fallback engines are recorded in stats/circuit breakers
+        // by the fan-out but do not turn an otherwise empty rescue into an
+        // error — the all-engines-failed error applies to the primary
+        // fan-out only.
+        Ok(outcome
+            .results
             .into_iter()
             .flat_map(|(_, results)| results)
             .collect())
@@ -988,7 +1098,7 @@ mod tests {
                 "b",
                 0,
                 "Rust Programming Lang",
-                "https://b.com/1",
+                "https://a.com/2",
                 "snippet",
             ),
             make_result("c", 0, "Python Tutorial", "https://c.com/1", "snippet"),
@@ -1132,13 +1242,22 @@ mod tests {
                 "https://a.com/1",
                 "This is a good snippet with enough content",
             ),
-            make_result("b", 0, "Bad Result", "https://b.com/1", ""),
-            make_result("c", 0, "Short Snippet", "https://c.com/1", "Hi"),
+            make_result("b", 1, "Bad Result", "https://b.com/1", ""),
+            make_result("c", 2, "Short Snippet", "https://c.com/1", "Hi"),
         ];
 
-        let filtered = Aggregator::detect_decoy(results, "test query");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].title, "Good Result");
+        // Decoy demotion, not removal: everything survives, the
+        // empty/short-snippet results sink below the good one and keep
+        // their relative order among themselves.
+        let demoted = Aggregator::detect_decoy(results, "test query");
+        assert_eq!(demoted.len(), 3);
+        assert_eq!(demoted[0].title, "Good Result");
+        assert_eq!(demoted[1].title, "Bad Result");
+        assert_eq!(demoted[2].title, "Short Snippet");
+        assert_eq!(
+            demoted.iter().map(|r| r.rank).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     #[tokio::test]
@@ -1153,16 +1272,93 @@ mod tests {
             ),
             make_result(
                 "b",
-                0,
+                1,
                 "Different Title",
                 "https://b.com/1",
                 "Good snippet here with enough content",
             ),
         ];
 
-        let filtered = Aggregator::detect_decoy(results, "test query");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].title, "Different Title");
+        // The exact-title result is demoted, not dropped.
+        let demoted = Aggregator::detect_decoy(results, "test query");
+        assert_eq!(demoted.len(), 2);
+        assert_eq!(demoted[0].title, "Different Title");
+        assert_eq!(demoted[1].title, "Test Query");
+    }
+
+    #[tokio::test]
+    async fn test_detect_decoy_official_exact_title_survives() {
+        // Official page: title is exactly the query, snippet is normal.
+        let results = vec![
+            make_result(
+                "a",
+                0,
+                "Rust",
+                "https://rust-lang.org/",
+                "The Rust programming language empowers everyone to build reliable software",
+            ),
+            make_result(
+                "b",
+                1,
+                "Rust tutorial for beginners",
+                "https://example-b.com/rust",
+                "A friendly tutorial covering ownership and borrowing basics",
+            ),
+        ];
+
+        let demoted = Aggregator::detect_decoy(results, "rust");
+        assert_eq!(demoted.len(), 2);
+        assert!(
+            demoted.iter().any(|r| r.url == "https://rust-lang.org/"),
+            "official exact-title result must survive demotion: {:?}",
+            demoted.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()
+        );
+        // Demoted below the non-decoy result, but still present.
+        assert_eq!(demoted[0].url, "https://example-b.com/rust");
+        assert_eq!(demoted[1].url, "https://rust-lang.org/");
+    }
+
+    #[tokio::test]
+    async fn test_decoy_detection_disabled_keeps_original_order() {
+        let official = make_result(
+            "only",
+            0,
+            "Rust",
+            "https://rust-lang.org/",
+            "The Rust programming language empowers everyone to build reliable software",
+        );
+        let other = make_result(
+            "only",
+            1,
+            "Rust tutorial for beginners",
+            "https://example-b.com/rust",
+            "A friendly tutorial covering ownership and borrowing basics",
+        );
+        let registry = make_registry_with_engines(vec![Arc::new(
+            FakeEngine::new("only", 0).with_results(vec![official, other]),
+        )]);
+        let agg = make_aggregator(registry, None);
+
+        let enabled = AggregatorOptions {
+            enable_decoy_detection: true,
+            ..Default::default()
+        };
+        let demoted = agg.search_with_options("rust", &enabled).await.unwrap();
+        assert_eq!(demoted.len(), 2);
+        assert_eq!(demoted[0].url, "https://example-b.com/rust");
+        assert_eq!(demoted[1].url, "https://rust-lang.org/");
+
+        let disabled = AggregatorOptions {
+            enable_decoy_detection: false,
+            ..Default::default()
+        };
+        let original = agg.search_with_options("rust", &disabled).await.unwrap();
+        assert_eq!(original.len(), 2);
+        assert_eq!(
+            original[0].url, "https://rust-lang.org/",
+            "with decoy detection disabled the original RRF order is kept"
+        );
+        assert_eq!(original[1].url, "https://example-b.com/rust");
     }
 
     #[tokio::test]
@@ -1194,6 +1390,153 @@ mod tests {
         assert!(engines.contains(&"good"));
         assert!(engines.contains(&"also_good"));
         assert!(!engines.contains(&"bad"));
+    }
+
+    #[tokio::test]
+    async fn test_search_all_engines_failed_returns_named_error() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::failing("bad_a")),
+            Arc::new(FakeEngine::failing("bad_b")),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        let result = agg.search("test query").await;
+        assert!(
+            result.is_err(),
+            "all-engines-failed must be Err, not Ok empty"
+        );
+        match result.err().unwrap() {
+            AppError::EngineError { message, .. } => {
+                assert!(message.contains("bad_a"), "missing engine name: {message}");
+                assert!(message.contains("bad_b"), "missing engine name: {message}");
+                assert!(
+                    message.contains("all"),
+                    "message should say all engines failed: {message}"
+                );
+            }
+            other => panic!("expected EngineError, got {other:?}"),
+        }
+
+        // Failures were still recorded before the error surfaced.
+        for name in ["bad_a", "bad_b"] {
+            let stat = stats.get(name).expect("failure recorded");
+            assert_eq!(stat.failures, 1, "{name} failures");
+            assert_eq!(stat.successes, 0, "{name} successes");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_search_success_empty_plus_failure_is_ok_empty() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("empty_ok", 0)),
+            Arc::new(FakeEngine::failing("bad")),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        // One engine succeeded (with zero results): still Ok, not an error.
+        let results = agg.search("test query").await.unwrap();
+        assert!(results.is_empty());
+        assert_eq!(stats.get("empty_ok").expect("recorded").successes, 1);
+        assert_eq!(stats.get("bad").expect("recorded").failures, 1);
+    }
+
+    #[tokio::test]
+    async fn test_search_all_circuits_open_returns_unavailable_error() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("e_a", 1)),
+            Arc::new(FakeEngine::new("e_b", 1)),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let mut agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        for name in ["e_a", "e_b"] {
+            if let Some(cb) = agg.circuit_breakers.get_mut(name) {
+                for _ in 0..3 {
+                    cb.record_failure().await;
+                }
+            }
+        }
+
+        let result = agg.search("test query").await;
+        assert!(result.is_err(), "all circuits open must be Err");
+        match result.err().unwrap() {
+            AppError::EngineError { message, .. } => {
+                assert!(
+                    message.contains("unavailable"),
+                    "message should say unavailable: {message}"
+                );
+                assert!(
+                    message.contains("circuit"),
+                    "message should mention circuit breakers: {message}"
+                );
+                assert!(message.contains("e_a"), "missing engine name: {message}");
+                assert!(message.contains("e_b"), "missing engine name: {message}");
+            }
+            other => panic!("expected EngineError, got {other:?}"),
+        }
+
+        // No engine was attempted while every circuit was open.
+        assert!(stats.get("e_a").is_none());
+        assert!(stats.get("e_b").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_search_partial_failure_with_results_ok_and_stats_cb() {
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("good", 2)),
+            Arc::new(FakeEngine::failing("bad")),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        let results = agg.search("test query").await.unwrap();
+        assert!(!results.is_empty(), "partial success must return results");
+        assert!(results.iter().all(|r| r.engine == "good"));
+
+        assert_eq!(stats.get("good").expect("good recorded").successes, 1);
+        let bad = stats.get("bad").expect("bad recorded");
+        assert_eq!(bad.failures, 1);
+        assert!(
+            bad.last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("fake failure")),
+            "bad last_error: {:?}",
+            bad.last_error
+        );
+
+        let snapshots = agg.circuit_snapshots();
+        let bad_snap = snapshots
+            .iter()
+            .find(|(name, _, _)| name == "bad")
+            .expect("bad breaker snapshot");
+        assert_eq!(bad_snap.1, CircuitState::Closed);
+        assert_eq!(bad_snap.2, 1, "one failure must reach the circuit breaker");
     }
 
     #[tokio::test]

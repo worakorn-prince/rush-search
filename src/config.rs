@@ -27,6 +27,18 @@ fn default_cache_read_connections() -> usize {
     4
 }
 
+/// Default maximum response-body size (bytes) accepted for a fetched page
+/// (5 MiB; env `RUSH_SEARCH_MAX_RESPONSE_BYTES`).
+pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: u64 = 5_242_880;
+
+/// Minimum accepted value for `max_response_bytes` (64 KiB); smaller env
+/// values are clamped up to this floor.
+pub(crate) const MIN_MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+
+fn default_max_response_bytes() -> u64 {
+    DEFAULT_MAX_RESPONSE_BYTES
+}
+
 /// Cache settings.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheConfig {
@@ -72,6 +84,12 @@ pub struct NetworkConfig {
 pub struct SafetyConfig {
     pub allow_private_hosts: bool,
     pub max_content_chars: usize,
+    /// Maximum response-body bytes accepted for a fetched page before
+    /// decoding (env `RUSH_SEARCH_MAX_RESPONSE_BYTES`, default 5 MiB,
+    /// clamped to at least 64 KiB when set via env). Independent of
+    /// `max_content_chars`, which still truncates the decoded content.
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: u64,
     pub download_dir: PathBuf,
     pub max_download_bytes: u64,
     pub doc_sandbox_dir: Option<PathBuf>,
@@ -196,6 +214,7 @@ impl Default for AppConfig {
             safety: SafetyConfig {
                 allow_private_hosts: false,
                 max_content_chars: 100_000,
+                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
                 download_dir: PathBuf::from("./downloads"),
                 max_download_bytes: 52_428_800,
                 doc_sandbox_dir: None,
@@ -351,6 +370,12 @@ impl AppConfig {
             config.safety.max_content_chars = v.parse().map_err(|e| {
                 AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_CONTENT_CHARS: {e}"))
             })?;
+        }
+        if let Some(v) = get("RUSH_SEARCH_MAX_RESPONSE_BYTES") {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::ConfigError(format!("invalid RUSH_SEARCH_MAX_RESPONSE_BYTES: {e}"))
+            })?;
+            config.safety.max_response_bytes = parsed.max(MIN_MAX_RESPONSE_BYTES);
         }
         if let Some(v) = get("RUSH_SEARCH_DOWNLOAD_DIR") {
             config.safety.download_dir = PathBuf::from(v);
@@ -540,6 +565,7 @@ mod tests {
         assert_eq!(config.browser.timeout_seconds, 60);
         assert!(!config.safety.allow_private_hosts);
         assert_eq!(config.safety.max_content_chars, 100_000);
+        assert_eq!(config.safety.max_response_bytes, 5_242_880);
         assert_eq!(
             config.safety.download_dir,
             std::path::PathBuf::from("./downloads")
@@ -580,6 +606,45 @@ mod tests {
             )
             .expect("read connections should load");
             assert_eq!(config.cache.read_connections, expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn test_max_response_bytes_override() {
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_RESPONSE_BYTES", "10485760")]).into_iter(),
+        )
+        .expect("max response bytes override should load");
+        assert_eq!(config.safety.max_response_bytes, 10_485_760);
+    }
+
+    #[test]
+    fn test_max_response_bytes_clamped_to_minimum() {
+        for raw in ["0", "1", "1024", "65535"] {
+            let config = AppConfig::from_env_vars(
+                env_map(&[("RUSH_SEARCH_MAX_RESPONSE_BYTES", raw)]).into_iter(),
+            )
+            .expect("small max response bytes should load clamped");
+            assert_eq!(config.safety.max_response_bytes, 64 * 1024, "raw={raw}");
+        }
+        let config = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_RESPONSE_BYTES", "65536")]).into_iter(),
+        )
+        .expect("exact minimum should load");
+        assert_eq!(config.safety.max_response_bytes, 64 * 1024);
+    }
+
+    #[test]
+    fn test_invalid_max_response_bytes_returns_app_error() {
+        let result = AppConfig::from_env_vars(
+            env_map(&[("RUSH_SEARCH_MAX_RESPONSE_BYTES", "huge")]).into_iter(),
+        );
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AppError::ConfigError(msg) => {
+                assert!(msg.contains("RUSH_SEARCH_MAX_RESPONSE_BYTES"));
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
         }
     }
 
