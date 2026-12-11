@@ -547,12 +547,14 @@ impl HttpFetcher {
         Ok(map)
     }
 
-    /// Process a successful text response: status check, content-type guard,
-    /// charset decode and truncation.
-    async fn process_text_response(
+    /// Read a response body as decoded text without truncating it to a
+    /// character budget: status check, content-type guard, charset decode,
+    /// then `collect_capped` with the caller-supplied byte ceiling.
+    async fn collect_text_response(
         &self,
         response: reqwest::Response,
         url: &str,
+        max_bytes: usize,
     ) -> Result<String, AppError> {
         let status = response.status();
         if !status.is_success() {
@@ -569,6 +571,17 @@ impl HttpFetcher {
                 content_type.as_deref().unwrap_or("(none)")
             )));
         }
+        let bytes = Self::collect_capped(response, max_bytes, url).await?;
+        Ok(decode_body(&bytes, content_type.as_deref()))
+    }
+
+    /// Process a successful text response: status check, content-type guard,
+    /// charset decode and truncation.
+    async fn process_text_response(
+        &self,
+        response: reqwest::Response,
+        url: &str,
+    ) -> Result<String, AppError> {
         // เพดานไบต์สำหรับอ่าน body แบบสตรีมผ่าน collect_capped แทนการโหลดทั้งก้อน:
         // ตัวอักษรหนึ่งตัวอาจใช้ถึง 4 ไบต์ใน UTF-8 ดังนั้นเพดานจึงเท่ากับ
         // max_content_chars.saturating_mul(4) (saturating เพื่อกัน overflow)
@@ -577,16 +590,16 @@ impl HttpFetcher {
         // คืน error "content too large" ทันที ไม่ว่าจะประกาศผ่าน Content-Length
         // หรือมาสะสมเกินระหว่างการสตรีม
         let max_bytes = self.max_content_chars.saturating_mul(4).max(1_048_576);
-        let bytes = Self::collect_capped(response, max_bytes, url).await?;
-        let text = decode_body(&bytes, content_type.as_deref());
+        let text = self.collect_text_response(response, url, max_bytes).await?;
         let text = truncate_chars(&text, self.max_content_chars);
-        tracing::debug!(
-            url,
-            bytes = bytes.len(),
-            chars = text.chars().count(),
-            "fetch_text: done"
-        );
+        tracing::debug!(url, chars = text.chars().count(), "fetch_text: done");
         Ok(text)
+    }
+
+    /// Byte ceiling for engine fetches: `config.safety.max_response_bytes`
+    /// (default 5 MiB), independent of the user-facing character budget.
+    fn engine_max_bytes(&self) -> usize {
+        usize::try_from(self.config.safety.max_response_bytes).unwrap_or(usize::MAX)
     }
 
     /// อ่าน body แบบสตรีมทีละ chunk เข้า buffer โดยหยุดทันทีเมื่อเกิน `max_bytes`
@@ -649,6 +662,41 @@ impl HttpFetcher {
         tracing::debug!(url, "fetch_text_with_headers: requesting");
         let response = self.send_redirects_inner(url, Some(headers)).await?;
         self.process_text_response(response, url).await
+    }
+
+    /// Fetch `url` as text for a search engine.
+    ///
+    /// Same status/content-type/charset handling as [`fetch_text`], but the
+    /// decoded body is **not** truncated to `max_content_chars`: truncating a
+    /// JSON/HTML engine payload mid-stream would corrupt the tail results.
+    /// The only ceiling is `max_response_bytes` (default 5 MiB) enforced by
+    /// `collect_capped`; larger bodies fail with "content too large".
+    pub async fn fetch_engine_text(&self, url: &str) -> Result<String, AppError> {
+        self.fetch_engine_text_with_headers(url, &[]).await
+    }
+
+    /// Fetch `url` as text for a search engine, with custom headers.
+    ///
+    /// Engine counterpart of [`fetch_text_with_headers`]: headers ride the
+    /// same manual redirect loop, so `authorization`/`cookie` are still
+    /// stripped on cross-host/port hops (used for the GitHub token). The body
+    /// is capped only by `max_response_bytes`, never truncated by characters.
+    pub async fn fetch_engine_text_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<String, AppError> {
+        tracing::debug!(url, "fetch_engine_text_with_headers: requesting");
+        let response = self.send_redirects_inner(url, Some(headers)).await?;
+        let text = self
+            .collect_text_response(response, url, self.engine_max_bytes())
+            .await?;
+        tracing::debug!(
+            url,
+            chars = text.chars().count(),
+            "fetch_engine_text_with_headers: done"
+        );
+        Ok(text)
     }
 
     /// Fetch `url` as text, returning the decoded body and the declared content type.

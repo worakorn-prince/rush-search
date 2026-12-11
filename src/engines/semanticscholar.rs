@@ -3,7 +3,7 @@
 //! metadata as JSON.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -124,13 +124,15 @@ impl Engine for SemanticScholarEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value.get("data").and_then(Value::as_array) else {
-            return Vec::new();
-        };
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `data` array with no entries;
+        // malformed JSON or a missing/non-array `data` is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| engine_parse_error(self.name(), "missing data array in response"))?;
 
         let mut results = Vec::new();
         for item in items {
@@ -149,7 +151,7 @@ impl Engine for SemanticScholarEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -160,8 +162,8 @@ impl Engine for SemanticScholarEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -191,7 +193,7 @@ mod tests {
     fn test_parse_semanticscholar_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/semanticscholar/search.json");
-        let results = engine.parse(payload);
+        let results = engine.parse(payload).expect("fixture parses");
 
         assert_eq!(engine.name(), "semanticscholar");
         assert_eq!(
@@ -280,12 +282,21 @@ mod tests {
     #[test]
     fn test_parse_semanticscholar_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"data\":[]}").is_empty());
-        assert!(engine.parse("{\"data\":null}").is_empty());
-        assert!(engine.parse("{\"data\":\"nope\"}").is_empty());
+        // A well-formed empty `data` array is Ok(empty); a missing or
+        // non-array `data` (including null and wrong top-level shapes) is Err.
+        assert!(
+            engine
+                .parse("{\"data\":[]}")
+                .expect("valid empty data parses")
+                .is_empty()
+        );
+        for payload in ["", "{}", "[]", "{\"data\":null}", "{\"data\":\"nope\"}"] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "semanticscholar"),
+                "payload {payload:?} must name the semanticscholar engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -311,18 +322,22 @@ mod tests {
     #[test]
     fn test_parse_semanticscholar_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"data\":[").is_empty());
-        assert!(engine.parse("not json at all").is_empty());
+        assert!(engine.parse("{\"data\":[").is_err());
+        assert!(engine.parse("not json at all").is_err());
 
-        let title_only = engine.parse("{\"data\":[{\"title\":\"Only a title\"}]}");
+        let title_only = engine
+            .parse("{\"data\":[{\"title\":\"Only a title\"}]}")
+            .expect("structurally valid payload parses");
         assert!(
             title_only.is_empty(),
             "items without any URL source should be skipped"
         );
 
-        let partial = engine.parse(
-            "{\"data\":[{\"title\":\"Partial\",\"url\":\"https://example.com/p\",\"year\":\"2023\"}]}",
-        );
+        let partial = engine
+            .parse(
+                "{\"data\":[{\"title\":\"Partial\",\"url\":\"https://example.com/p\",\"year\":\"2023\"}]}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "Partial");
         assert_eq!(partial[0].url, "https://example.com/p");
@@ -332,9 +347,11 @@ mod tests {
             "a non-numeric year should leave published empty"
         );
 
-        let bad_year = engine.parse(
-            "{\"data\":[{\"title\":\"Bad year\",\"url\":\"https://example.com/b\",\"year\":999999999}]}",
-        );
+        let bad_year = engine
+            .parse(
+                "{\"data\":[{\"title\":\"Bad year\",\"url\":\"https://example.com/b\",\"year\":999999999}]}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(bad_year.len(), 1);
         assert!(bad_year[0].published.is_none());
     }

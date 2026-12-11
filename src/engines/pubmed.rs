@@ -3,7 +3,7 @@
 //! then `esummary` returns document summaries for those PMIDs.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -41,26 +41,30 @@ fn string_field(value: &Value, field: &str) -> Option<String> {
 }
 
 /// Extract PMIDs from an `esearch` JSON response.
-fn parse_esearch_ids(payload: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
-        return Vec::new();
-    };
-    let Some(ids) = value
+///
+/// `Err` on malformed JSON or a missing/non-array `esearchresult.idlist`;
+/// a well-formed empty `idlist` is `Ok(vec![])` (a genuine no-results
+/// answer, so `search` skips the summary step).
+fn parse_esearch_ids(payload: &str) -> Result<Vec<String>, AppError> {
+    let value: Value = serde_json::from_str(payload)
+        .map_err(|e| engine_parse_error("pubmed", format!("invalid esearch JSON: {e}")))?;
+    let ids = value
         .get("esearchresult")
         .and_then(|result| result.get("idlist"))
         .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+        .ok_or_else(|| {
+            engine_parse_error("pubmed", "missing esearchresult.idlist array in response")
+        })?;
 
-    ids.iter()
+    Ok(ids
+        .iter()
         .filter_map(|id| match id {
             Value::String(text) => Some(text.trim().to_string()),
             Value::Number(number) => Some(number.to_string()),
             _ => None,
         })
         .filter(|id| !id.is_empty())
-        .collect()
+        .collect())
 }
 
 /// Build the `esummary` request URL for a list of PMIDs.
@@ -174,20 +178,28 @@ impl Engine for PubMedEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(result) = value.get("result").and_then(Value::as_object) else {
-            return Vec::new();
-        };
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `result` object carrying no
+        // entries (empty/absent uids). Malformed JSON, a missing/non-object
+        // `result`, or a present-but-non-array `uids` is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| engine_parse_error(self.name(), "missing result object in response"))?;
 
-        let uids: Vec<String> = match result.get("uids").and_then(Value::as_array) {
-            Some(uids) => uids
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
+        let uids: Vec<String> = match result.get("uids") {
+            Some(uids_value) => {
+                let uids_arr = uids_value.as_array().ok_or_else(|| {
+                    engine_parse_error(self.name(), "result.uids is not an array")
+                })?;
+                uids_arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            }
             None => result
                 .iter()
                 .filter(|(key, value)| key.as_str() != "uids" && value.is_object())
@@ -224,7 +236,7 @@ impl Engine for PubMedEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -235,15 +247,15 @@ impl Engine for PubMedEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let search_url = self.build_url(query, max_results, filters);
-            let search_response = self.fetcher.fetch_text(&search_url).await?;
-            let ids = parse_esearch_ids(&search_response);
+            let search_response = self.fetcher.fetch_engine_text(&search_url).await?;
+            let ids = parse_esearch_ids(&search_response)?;
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
 
             let summary_url = esummary_url(&ids);
-            let summary_response = self.fetcher.fetch_text(&summary_url).await?;
-            let mut results = self.parse(&summary_response);
+            let summary_response = self.fetcher.fetch_engine_text(&summary_url).await?;
+            let mut results = self.parse(&summary_response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -281,7 +293,9 @@ mod tests {
     fn test_parse_pubmed_summary_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/pubmed/esummary.json");
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert!(
             results.len() >= 3,
@@ -325,11 +339,24 @@ mod tests {
     #[test]
     fn test_parse_pubmed_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"result\":[]}").is_empty());
-        assert!(engine.parse("{\"result\":{\"uids\":[]}}").is_empty());
+        // A well-formed `result` object with no entries is Ok(empty);
+        // a missing/non-object `result` is Err.
+        for payload in ["{\"result\":{\"uids\":[]}}", "{\"result\":{}}"] {
+            assert!(
+                engine
+                    .parse(payload)
+                    .expect("valid empty result parses")
+                    .is_empty(),
+                "payload {payload:?}"
+            );
+        }
+        for payload in ["", "{}", "[]", "{\"result\":[]}"] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "pubmed"),
+                "payload {payload:?} must name the pubmed engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -347,23 +374,22 @@ mod tests {
     #[test]
     fn test_parse_pubmed_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"result\":").is_empty());
-        assert!(engine.parse("{\"result\":{\"uids\":\"nope\"}}").is_empty());
-        assert!(
-            engine
-                .parse("{\"result\":{\"123\":{\"title\":\"Recovered\"}}}")
-                .len()
-                == 1
-        );
+        assert!(engine.parse("{\"result\":").is_err());
+        // A present-but-non-array uids is a broken structure, not empty.
+        assert!(engine.parse("{\"result\":{\"uids\":\"nope\"}}").is_err());
 
-        let partial = engine.parse("{\"result\":{\"123\":{\"title\":\"Recovered\"}}}");
+        let partial = engine
+            .parse("{\"result\":{\"123\":{\"title\":\"Recovered\"}}}")
+            .expect("structurally valid payload parses");
+        assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "Recovered");
         assert_eq!(partial[0].url, "https://pubmed.ncbi.nlm.nih.gov/123/");
         assert!(partial[0].snippet.is_empty());
         assert!(partial[0].published.is_none());
 
-        let bad_date =
-            engine.parse("{\"result\":{\"7\":{\"title\":\"X\",\"pubdate\":\"unknown\"}}}");
+        let bad_date = engine
+            .parse("{\"result\":{\"7\":{\"title\":\"X\",\"pubdate\":\"unknown\"}}}")
+            .expect("structurally valid payload parses");
         assert_eq!(bad_date.len(), 1);
         assert!(bad_date[0].published.is_none());
     }
@@ -372,7 +398,7 @@ mod tests {
     fn test_parse_esearch_ids() {
         let payload = include_str!("../../tests/fixtures/pubmed/esearch.json");
         assert_eq!(
-            parse_esearch_ids(payload),
+            parse_esearch_ids(payload).expect("fixture parses"),
             vec![
                 "39000001".to_string(),
                 "39000002".to_string(),
@@ -380,13 +406,20 @@ mod tests {
             ]
         );
 
-        assert!(parse_esearch_ids("").is_empty());
-        assert!(parse_esearch_ids("{}").is_empty());
-        assert!(parse_esearch_ids("{\"esearchresult\":{}}").is_empty());
-        assert!(parse_esearch_ids("{\"esearchresult\":{\"idlist\":[]}}").is_empty());
-        assert!(parse_esearch_ids("{\"esearchresult\":{\"idlist\":\"nope\"}}").is_empty());
+        // Malformed JSON or a missing/non-array idlist is Err; a valid
+        // empty idlist is Ok(vec![]) so search returns Ok(empty).
+        assert!(parse_esearch_ids("").is_err());
+        assert!(parse_esearch_ids("{}").is_err());
+        assert!(parse_esearch_ids("{\"esearchresult\":{}}").is_err());
+        assert!(parse_esearch_ids("{\"esearchresult\":{\"idlist\":\"nope\"}}").is_err());
+        assert!(
+            parse_esearch_ids("{\"esearchresult\":{\"idlist\":[]}}")
+                .expect("valid empty idlist parses")
+                .is_empty()
+        );
         assert_eq!(
-            parse_esearch_ids("{\"esearchresult\":{\"idlist\":[39000001,\" 39000002 \",7]}}"),
+            parse_esearch_ids("{\"esearchresult\":{\"idlist\":[39000001,\" 39000002 \",7]}}")
+                .expect("mixed id types parse"),
             vec![
                 "39000001".to_string(),
                 "39000002".to_string(),

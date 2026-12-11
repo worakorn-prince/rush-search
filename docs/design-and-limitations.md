@@ -158,7 +158,15 @@ In pipeline terms:
   5 MiB / `5242880`, env `RUSH_SEARCH_MAX_RESPONSE_BYTES`, clamped to at
   least 64 KiB — independent of `max_content_chars`, which still truncates
   the decoded content afterwards); `fetch_bytes`/`fetch_text_with_type`
-  use the caller-supplied cap.
+  use the caller-supplied cap. Search-engine fetches use
+  `fetch_engine_text`/`fetch_engine_text_with_headers` instead: the same
+  status/content-type/charset handling, but no `max_content_chars`
+  truncation — the body is capped only by `max_response_bytes`, so a
+  payload is never cut mid-JSON before parsing. Engine parsers return
+  `Err` for unreadable payloads (malformed JSON/XML, missing main
+  structure, CAPTCHA/blocked page) and `Ok(empty)` only for a recognised
+  response with no results, so the aggregator records parse failures in
+  stats/circuit breakers rather than counting them as empty successes.
 - **Browser fallback** (`src/browser.rs`, off by default): when enabled and
   a Chromium-compatible browser is found, JavaScript pages are rendered by
   launching the external browser — automatically for HTML that extracts to

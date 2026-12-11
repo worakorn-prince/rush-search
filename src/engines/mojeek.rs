@@ -5,7 +5,7 @@
 
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, normalize_url};
+use crate::engines::base::{Engine, engine_parse_error, normalize_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
@@ -66,7 +66,13 @@ impl Engine for MojeekEngine {
         url
     }
 
-    fn parse(&self, html: &str) -> Vec<SearchResult> {
+    fn parse(&self, html: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) criteria (TASK-061): the results page structure is
+        // present (`.results-standard` container) or the page carries a
+        // known no-results message, but no result entries were extracted.
+        // Err criteria: CAPTCHA/blocked markers, or neither results nor
+        // any page/no-results marker (blocked page, changed structure,
+        // blank document) — unreadable, not an empty success.
         let document = Html::parse_document(html);
         let mut results = Vec::new();
 
@@ -108,7 +114,32 @@ impl Engine for MojeekEngine {
             });
         }
 
-        results
+        if !results.is_empty() {
+            return Ok(results);
+        }
+        let page_text = document
+            .root_element()
+            .text()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        const BLOCKED_MARKERS: [&str; 3] = ["captcha", "403 forbidden", "access denied"];
+        if BLOCKED_MARKERS.iter().any(|m| page_text.contains(m)) {
+            return Err(engine_parse_error(
+                self.name(),
+                "blocked or CAPTCHA page (no results readable)",
+            ));
+        }
+        let has_results_container = document
+            .select(&Selector::parse(".results-standard").expect("valid selector"))
+            .next()
+            .is_some();
+        if has_results_container || page_text.contains("no results") {
+            return Ok(results);
+        }
+        Err(engine_parse_error(
+            self.name(),
+            "no Mojeek results or recognizable page structure found",
+        ))
     }
 
     fn search<'a>(
@@ -119,8 +150,8 @@ impl Engine for MojeekEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -153,7 +184,7 @@ mod tests {
         let html = include_str!("../../tests/fixtures/mojeek/results_page_1.html");
         let fetcher = test_fetcher();
         let engine = MojeekEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
 
         assert!(
             results.len() >= 5,
@@ -179,7 +210,7 @@ mod tests {
         let html = include_str!("../../tests/fixtures/mojeek/results_page_2.html");
         let fetcher = test_fetcher();
         let engine = MojeekEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
 
         assert!(
             results.len() >= 5,
@@ -196,20 +227,62 @@ mod tests {
 
     #[test]
     fn test_parse_empty_html() {
+        // A blank document carries neither results nor page structure:
+        // unreadable (Err), not a successful empty answer.
         let html = "<html><body></body></html>";
         let fetcher = test_fetcher();
         let engine = MojeekEngine::new(fetcher);
-        let results = engine.parse(html);
-        assert!(results.is_empty());
+        let err = engine.parse(html).expect_err("blank page must be Err");
+        assert!(matches!(err, AppError::EngineError { engine, .. } if engine == "mojeek"));
     }
 
     #[test]
     fn test_parse_malformed_html() {
+        // The `.results-standard` page structure is present but the only
+        // entry is incomplete (empty href) and gets skipped per-item:
+        // a genuine empty page, Ok(empty).
         let html = "<div class=\"results-standard\"><div class=\"result\"><h3 class=\"title\"><a href=\"\">Incomplete";
         let fetcher = test_fetcher();
         let engine = MojeekEngine::new(fetcher);
-        let results = engine.parse(html);
-        assert!(results.is_empty() || results.iter().all(|r| !r.title.is_empty()));
+        assert!(
+            engine
+                .parse(html)
+                .expect("page structure present parses")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_parse_captcha_page_is_err() {
+        let html = "<html><body><h1>403 Forbidden</h1>\
+                    <p>Access denied. Please complete the CAPTCHA.</p></body></html>";
+        let fetcher = test_fetcher();
+        let engine = MojeekEngine::new(fetcher);
+        let err = engine.parse(html).expect_err("blocked page must be Err");
+        assert!(matches!(err, AppError::EngineError { engine, .. } if engine == "mojeek"));
+    }
+
+    #[test]
+    fn test_parse_no_results_page_is_ok_empty() {
+        let fetcher = test_fetcher();
+        let engine = MojeekEngine::new(fetcher);
+        // Known no-results message inside the page structure.
+        let with_message = "<html><body><div class=\"results-standard\">\
+            <p>No results found for zzzzqqqq</p></div></body></html>";
+        assert!(
+            engine
+                .parse(with_message)
+                .expect("genuine no-results page parses")
+                .is_empty()
+        );
+        // Bare page structure with no entries is also a genuine empty.
+        let bare_structure = "<html><body><div class=\"results-standard\"></div></body></html>";
+        assert!(
+            engine
+                .parse(bare_structure)
+                .expect("empty results structure parses")
+                .is_empty()
+        );
     }
 
     #[test]

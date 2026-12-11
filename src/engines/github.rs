@@ -2,7 +2,7 @@
 //! Uses the public `/search/repositories` REST API without authentication.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use crate::keystore::Keystore;
@@ -107,13 +107,15 @@ impl Engine for GitHubEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value.get("items").and_then(Value::as_array) else {
-            return Vec::new();
-        };
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `items` array with no entries;
+        // malformed JSON or a missing/non-array `items` is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| engine_parse_error(self.name(), "missing items array in response"))?;
 
         let mut results = Vec::new();
         for item in items {
@@ -145,7 +147,7 @@ impl Engine for GitHubEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -163,9 +165,9 @@ impl Engine for GitHubEngine {
                 .collect();
             let response = self
                 .fetcher
-                .fetch_text_with_headers(&url, &header_refs)
+                .fetch_engine_text_with_headers(&url, &header_refs)
                 .await?;
-            let mut results = self.parse(&response);
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -198,7 +200,9 @@ mod tests {
     fn test_parse_github_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/github/repositories.json");
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert!(
             results.len() >= 3,
@@ -229,11 +233,27 @@ mod tests {
     #[test]
     fn test_parse_github_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"items\":[]}").is_empty());
-        assert!(engine.parse("{\"items\":\"nope\"}").is_empty());
+        // A well-formed empty `items` array is Ok(empty); a missing or
+        // non-array `items` (including error envelopes without items) is Err.
+        assert!(
+            engine
+                .parse("{\"items\":[]}")
+                .expect("valid empty items parses")
+                .is_empty()
+        );
+        for payload in [
+            "",
+            "{}",
+            "[]",
+            "{\"items\":\"nope\"}",
+            "{\"message\":\"Bad credentials\"}",
+        ] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "github"),
+                "payload {payload:?} must name the github engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -250,10 +270,11 @@ mod tests {
     #[test]
     fn test_parse_github_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"items\":[").is_empty());
+        assert!(engine.parse("{\"items\":[").is_err());
 
         let partial = engine
-            .parse("{\"items\":[{\"full_name\":\"a/b\",\"html_url\":\"https://github.com/a/b\"}]}");
+            .parse("{\"items\":[{\"full_name\":\"a/b\",\"html_url\":\"https://github.com/a/b\"}]}")
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "a/b");
         assert_eq!(partial[0].url, "https://github.com/a/b");
@@ -289,7 +310,9 @@ mod tests {
                 }
             ]
         }"#;
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].snippet, "Rust · 10 stars");

@@ -2,7 +2,7 @@
 //! Uses the public `/works` REST API, which returns scholarly metadata as JSON.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -106,17 +106,18 @@ impl Engine for CrossrefEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed envelope with an empty items
+        // array; malformed JSON or a missing/non-array message.items is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
             .get("message")
             .and_then(|message| message.get("items"))
             .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
+            .ok_or_else(|| {
+                engine_parse_error(self.name(), "missing message.items array in response")
+            })?;
 
         let mut results = Vec::new();
         for item in items {
@@ -161,7 +162,7 @@ impl Engine for CrossrefEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -172,8 +173,8 @@ impl Engine for CrossrefEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -203,7 +204,7 @@ mod tests {
     fn test_parse_crossref_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/crossref/works.json");
-        let results = engine.parse(payload);
+        let results = engine.parse(payload).expect("fixture parses");
 
         assert!(
             results.len() >= 3,
@@ -249,11 +250,19 @@ mod tests {
     #[test]
     fn test_parse_crossref_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"message\":{}}").is_empty());
-        assert!(engine.parse("{\"message\":{\"items\":[]}}").is_empty());
+        // Well-formed envelope with an empty items array is a genuine
+        // no-results answer; anything structurally off is Err.
+        let empty = engine
+            .parse("{\"message\":{\"items\":[]}}")
+            .expect("valid empty items parses");
+        assert!(empty.is_empty());
+        for payload in ["", "{}", "[]", "{\"message\":{}}"] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "crossref"),
+                "payload {payload:?} must name the crossref engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -269,18 +278,101 @@ mod tests {
     #[test]
     fn test_parse_crossref_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"message\":").is_empty());
-        assert!(
-            engine
-                .parse("{\"message\":{\"items\":\"nope\"}}")
-                .is_empty()
-        );
+        // Truncated JSON and a non-array items field are unreadable
+        // responses, not empty successes.
+        assert!(engine.parse("{\"message\":").is_err());
+        assert!(engine.parse("{\"message\":{\"items\":\"nope\"}}").is_err());
 
-        let partial = engine.parse("{\"message\":{\"items\":[{\"DOI\":\"10.1/x\"}]}}");
+        // Missing per-item fields keep the old DOI/title fallback.
+        let partial = engine
+            .parse("{\"message\":{\"items\":[{\"DOI\":\"10.1/x\"}]}}")
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "10.1/x");
         assert_eq!(partial[0].url, "https://doi.org/10.1/x");
         assert!(partial[0].snippet.is_empty());
         assert!(partial[0].published.is_none());
+    }
+
+    fn spawn_loopback_once(body: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/works")
+    }
+
+    fn loopback_fetcher(max_response_bytes: u64) -> Arc<HttpFetcher> {
+        let mut config = AppConfig::default();
+        config.safety.allow_private_hosts = true;
+        config.safety.max_response_bytes = max_response_bytes;
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client builds");
+        Arc::new(HttpFetcher::new(client, &config))
+    }
+
+    #[tokio::test]
+    async fn test_engine_fetch_over_100k_chars_parses_same_count() {
+        // TASK-061 mandatory: a >100k-char JSON body must survive the engine
+        // fetch path (fetch_text would truncate at max_content_chars and the
+        // tail would be lost) and parse to the same number of results.
+        let long_abstract = "x".repeat(150_000);
+        let payload = format!(
+            "{{\"message\":{{\"items\":[\
+             {{\"DOI\":\"10.1/a\",\"title\":[\"One\"],\"abstract\":\"{long_abstract}\"}},\
+             {{\"DOI\":\"10.1/b\",\"title\":[\"Two\"]}},\
+             {{\"DOI\":\"10.1/c\",\"title\":[\"Three\"]}}]}}}}"
+        );
+        assert!(payload.chars().count() > 100_000);
+
+        let engine = CrossrefEngine::new(loopback_fetcher(5_242_880));
+        let direct = engine.parse(&payload).expect("direct parse succeeds");
+        assert_eq!(direct.len(), 3);
+
+        let url = spawn_loopback_once(payload);
+        let fetched = engine
+            .fetcher
+            .fetch_engine_text(&url)
+            .await
+            .expect("engine fetch succeeds");
+        assert!(fetched.chars().count() > 100_000);
+        let via_loopback = engine.parse(&fetched).expect("loopback parse succeeds");
+        assert_eq!(via_loopback.len(), direct.len());
+        assert_eq!(via_loopback[2].title, "Three");
+    }
+
+    #[tokio::test]
+    async fn test_engine_fetch_over_byte_cap_errors() {
+        // Body larger than the configured max_response_bytes must fail with
+        // the collect_capped "content too large" error, not a truncation.
+        let payload = format!(
+            "{{\"message\":{{\"items\":[{{\"DOI\":\"10.1/a\",\"title\":[\"{}\"]}}]}}}}",
+            "y".repeat(100_000)
+        );
+        let engine = CrossrefEngine::new(loopback_fetcher(64 * 1024));
+        let url = spawn_loopback_once(payload);
+        let result = engine.fetcher.fetch_engine_text(&url).await;
+        match result {
+            Err(AppError::FetchError(message)) => {
+                assert!(message.contains("content too large"), "got: {message}");
+                assert!(message.contains("65536"), "got: {message}");
+            }
+            other => panic!("expected FetchError, got {other:?}"),
+        }
     }
 }

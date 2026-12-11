@@ -5,7 +5,7 @@
 
 use crate::categories::{SearchCategory, SearchFilters};
 use crate::engines::base::SearchResult;
-use crate::engines::base::{Engine, unwrap_redirect_url};
+use crate::engines::base::{Engine, engine_parse_error, unwrap_redirect_url};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use futures::future::BoxFuture;
@@ -62,7 +62,13 @@ impl Engine for DuckDuckGoEngine {
         )
     }
 
-    fn parse(&self, html: &str) -> Vec<SearchResult> {
+    fn parse(&self, html: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) criteria (TASK-061): the results page structure is
+        // present (`.results` container) or the page carries a known
+        // no-results message, but no result entries were extracted.
+        // Err criteria: CAPTCHA/anomaly markers, or neither results nor
+        // any page/no-results marker (blocked page, changed structure,
+        // blank document) — that is unreadable, not an empty success.
         let document = Html::parse_document(html);
         let mut results = Vec::new();
 
@@ -111,7 +117,32 @@ impl Engine for DuckDuckGoEngine {
             });
         }
 
-        results
+        if !results.is_empty() {
+            return Ok(results);
+        }
+        let page_text = document
+            .root_element()
+            .text()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        const BLOCKED_MARKERS: [&str; 3] = ["captcha", "bots use duckduckgo", "unusual traffic"];
+        if BLOCKED_MARKERS.iter().any(|m| page_text.contains(m)) {
+            return Err(engine_parse_error(
+                self.name(),
+                "blocked or CAPTCHA page (no results readable)",
+            ));
+        }
+        let has_results_container = document
+            .select(&Selector::parse(".results").expect("valid selector"))
+            .next()
+            .is_some();
+        if has_results_container || page_text.contains("no results") {
+            return Ok(results);
+        }
+        Err(engine_parse_error(
+            self.name(),
+            "no DuckDuckGo results or recognizable page structure found",
+        ))
     }
 
     fn search<'a>(
@@ -122,8 +153,8 @@ impl Engine for DuckDuckGoEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -156,7 +187,7 @@ mod tests {
         let html = include_str!("../../tests/fixtures/duckduckgo/results_page_1.html");
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
 
         assert!(
             results.len() >= 5,
@@ -182,7 +213,7 @@ mod tests {
         let html = include_str!("../../tests/fixtures/duckduckgo/results_page_2.html");
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
 
         assert!(
             results.len() >= 5,
@@ -199,21 +230,56 @@ mod tests {
 
     #[test]
     fn test_parse_empty_html() {
+        // A blank document carries neither results nor page structure:
+        // unreadable (Err), not a successful empty answer.
         let html = "<html><body></body></html>";
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
-        assert!(results.is_empty());
+        let err = engine.parse(html).expect_err("blank page must be Err");
+        assert!(matches!(err, AppError::EngineError { engine, .. } if engine == "duckduckgo"));
     }
 
     #[test]
     fn test_parse_malformed_html() {
+        // A lone result fragment without the `.results` page container or
+        // any no-results marker is not a recognisable DuckDuckGo page.
         let html = "<div class=\"result\"><h2 class=\"result__title\"><a href=\"\">Incomplete";
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
-        // Should not panic, may return empty or partial results
-        assert!(results.is_empty() || results.iter().all(|r| !r.title.is_empty()));
+        assert!(engine.parse(html).is_err());
+    }
+
+    #[test]
+    fn test_parse_captcha_page_is_err() {
+        let html = "<html><body><p>Unfortunately, bots use DuckDuckGo too. \
+                    Please solve the CAPTCHA below.</p></body></html>";
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        let err = engine.parse(html).expect_err("captcha page must be Err");
+        assert!(matches!(err, AppError::EngineError { engine, .. } if engine == "duckduckgo"));
+    }
+
+    #[test]
+    fn test_parse_no_results_page_is_ok_empty() {
+        let fetcher = test_fetcher();
+        let engine = DuckDuckGoEngine::new(fetcher);
+        // Known no-results message inside the page structure.
+        let with_message = "<html><body><div class=\"results\">\
+            <p>No results found for \"zzzzqqqq\"</p></div></body></html>";
+        assert!(
+            engine
+                .parse(with_message)
+                .expect("genuine no-results page parses")
+                .is_empty()
+        );
+        // Bare page structure with no entries is also a genuine empty.
+        let bare_structure = "<html><body><div class=\"results\"></div></body></html>";
+        assert!(
+            engine
+                .parse(bare_structure)
+                .expect("empty results structure parses")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -277,7 +343,7 @@ mod tests {
         "#;
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
         assert_eq!(results.len(), 4);
         assert_eq!(results[0].url, "https://example.com/a?x=1");
         assert_eq!(results[1].url, "https://example.org/b");
@@ -299,7 +365,7 @@ mod tests {
         "#;
         let fetcher = test_fetcher();
         let engine = DuckDuckGoEngine::new(fetcher);
-        let results = engine.parse(html);
+        let results = engine.parse(html).expect("fixture page parses");
         assert_eq!(results.len(), 2);
         assert!(
             results[0].url.starts_with("https://duckduckgo.com/l/"),

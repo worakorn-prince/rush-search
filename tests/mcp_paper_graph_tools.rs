@@ -131,8 +131,8 @@ fn spawn_openalex_server() -> String {
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("/");
 
-            let response = if path == "/works/W1000000001"
-                || path == "/works/https%3A%2F%2Fdoi.org%2F10.5555%2Ftest-paper"
+            let response = if path.starts_with("/works/W1000000001")
+                || path.starts_with("/works/https%3A%2F%2Fdoi.org%2F10.5555%2Ftest-paper")
             {
                 let body = r#"{"id":"https://openalex.org/W1000000001","doi":"https://doi.org/10.5555/test-paper","display_name":"Test Paper","title":"Test Paper Title","publication_year":2024,"primary_location":{"source":{"display_name":"Test Journal"}},"authorships":[{"author":{"display_name":"Alice Author"}}],"cited_by_count":42,"referenced_works":["https://openalex.org/W2000000002"],"cited_by_api_url":"https://api.openalex.org/works?filter=cites:W1000000001"}"#;
                 format!(

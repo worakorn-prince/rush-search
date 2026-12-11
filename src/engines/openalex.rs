@@ -2,13 +2,20 @@
 //! Uses the public `/works` REST API, which returns scholarly works as JSON.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::sync::Arc;
+
+/// Fields requested via `select=`: every top-level field the parser reads
+/// (`work_url`, title fallback, `publication_date`, snippet authors/year/
+/// source). Nested objects are requested whole; only top-level trimming is
+/// applied.
+pub(crate) const OPENALEX_SELECT_FIELDS: &str =
+    "id,doi,display_name,title,publication_date,publication_year,authorships,primary_location";
 
 /// OpenAlex scholarly works search.
 #[derive(Debug, Clone)]
@@ -123,20 +130,27 @@ impl Engine for OpenAlexEngine {
         _filters: Option<&SearchFilters>,
     ) -> String {
         let per_page = max_results.clamp(1, 50);
+        // `select=` restricts the payload to exactly what the parser reads
+        // (id/doi/display_name/title/publication_date/publication_year/
+        // authorships/primary_location) so large unused fields such as the
+        // inverted-index abstract cannot push results past the byte cap.
         format!(
-            "https://api.openalex.org/works?search={}&per-page={}",
+            "https://api.openalex.org/works?search={}&per-page={}&select={}",
             urlencoding::encode(query),
-            per_page
+            per_page,
+            OPENALEX_SELECT_FIELDS
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value.get("results").and_then(Value::as_array) else {
-            return Vec::new();
-        };
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `results` array with no entries;
+        // malformed JSON or a missing/non-array `results` is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| engine_parse_error(self.name(), "missing results array in response"))?;
 
         let mut results = Vec::new();
         for item in items {
@@ -164,7 +178,7 @@ impl Engine for OpenAlexEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -175,8 +189,8 @@ impl Engine for OpenAlexEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -206,7 +220,9 @@ mod tests {
     fn test_parse_openalex_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/openalex/works.json");
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert!(
             results.len() >= 3,
@@ -248,11 +264,21 @@ mod tests {
     #[test]
     fn test_parse_openalex_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"results\":[]}").is_empty());
-        assert!(engine.parse("{\"results\":\"nope\"}").is_empty());
+        // A well-formed empty `results` array is Ok(empty); a missing or
+        // non-array `results` is Err.
+        assert!(
+            engine
+                .parse("{\"results\":[]}")
+                .expect("valid empty results parses")
+                .is_empty()
+        );
+        for payload in ["", "{}", "[]", "{\"results\":\"nope\"}"] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "openalex"),
+                "payload {payload:?} must name the openalex engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -262,23 +288,44 @@ mod tests {
         assert!(url.contains("https://api.openalex.org/works"));
         assert!(url.contains("search=rust%20programming"));
         assert!(url.contains("per-page=5"));
+        // select= must cover every field the parser reads.
+        assert!(url.contains(&format!("select={OPENALEX_SELECT_FIELDS}")));
+        for field in [
+            "id",
+            "doi",
+            "display_name",
+            "title",
+            "publication_date",
+            "publication_year",
+            "authorships",
+            "primary_location",
+        ] {
+            assert!(
+                OPENALEX_SELECT_FIELDS.split(',').any(|f| f == field),
+                "select missing {field}"
+            );
+        }
     }
 
     #[test]
     fn test_parse_openalex_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"results\":[").is_empty());
+        assert!(engine.parse("{\"results\":[").is_err());
 
-        let partial = engine.parse("{\"results\":[{\"id\":\"https://openalex.org/W9\"}]}");
+        let partial = engine
+            .parse("{\"results\":[{\"id\":\"https://openalex.org/W9\"}]}")
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "https://openalex.org/W9");
         assert_eq!(partial[0].url, "https://openalex.org/W9");
         assert!(partial[0].snippet.is_empty());
         assert!(partial[0].published.is_none());
 
-        let bad_date = engine.parse(
-            "{\"results\":[{\"id\":\"https://openalex.org/W8\",\"display_name\":\"X\",\"publication_date\":\"not-a-date\"}]}",
-        );
+        let bad_date = engine
+            .parse(
+                "{\"results\":[{\"id\":\"https://openalex.org/W8\",\"display_name\":\"X\",\"publication_date\":\"not-a-date\"}]}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(bad_date.len(), 1);
         assert_eq!(bad_date[0].title, "X");
         assert!(bad_date[0].published.is_none());

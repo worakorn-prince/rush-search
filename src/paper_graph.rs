@@ -21,6 +21,17 @@ use std::time::Duration;
 /// hanging fallback source cannot stall the whole call.
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// OpenAlex `select=` for the root-work lookup: every field `parse_work`
+/// reads plus `referenced_works`, which `fetch_references` reads from the
+/// root payload.
+const OPENALEX_ROOT_SELECT: &str = "id,doi,display_name,title,publication_year,cited_by_count,authorships,primary_location,referenced_works";
+
+/// OpenAlex `select=` for references/citations list lookups: the same
+/// `parse_work` fields minus `referenced_works`, which list responses
+/// never consume.
+const OPENALEX_LIST_SELECT: &str =
+    "id,doi,display_name,title,publication_year,cited_by_count,authorships,primary_location";
+
 /// OpenAlex paper node produced by [`parse_work`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperNode {
@@ -606,7 +617,7 @@ async fn fetch_openalex_root(
 ) -> Result<(Value, PaperNode), AppError> {
     let root_url = build_work_url(base_url, identifier)?;
     let root_text = http
-        .fetch_text(&root_url)
+        .fetch_engine_text(&root_url)
         .await
         .map_err(|e| AppError::FetchError(format!("root work fetch failed: {e}")))?;
     let root_value: Value = serde_json::from_str(&root_text)
@@ -856,7 +867,9 @@ fn build_work_url(base_url: &str, identifier: &str) -> Result<String, AppError> 
     let base = base_url.trim_end_matches('/');
     // Percent-encode the path segment (identifier may be a URL like https://doi.org/...).
     let encoded = urlencoding::encode(identifier);
-    Ok(format!("{base}/works/{encoded}"))
+    Ok(format!(
+        "{base}/works/{encoded}?select={OPENALEX_ROOT_SELECT}"
+    ))
 }
 
 async fn fetch_references(
@@ -900,12 +913,12 @@ async fn fetch_references(
         .collect();
     let filter = ids.join("|");
     let url = format!(
-        "{base}/works?filter=openalex_id:{filter}&per-page={limit}",
+        "{base}/works?filter=openalex_id:{filter}&per-page={limit}&select={OPENALEX_LIST_SELECT}",
         base = base_url.trim_end_matches('/'),
         limit = options.limit
     );
     let text = http
-        .fetch_text(&url)
+        .fetch_engine_text(&url)
         .await
         .map_err(|e| AppError::FetchError(format!("references request failed: {e}")))?;
     let resp: OpenAlexWorksResponse = serde_json::from_str(&text)
@@ -937,12 +950,12 @@ async fn fetch_citations(
 ) -> Result<(Vec<PaperNode>, bool, Option<String>), AppError> {
     let base = base_url.trim_end_matches('/');
     let url = format!(
-        "{base}/works?filter=cites:{root_id}&per-page={limit}&sort=cited_by_count:desc",
+        "{base}/works?filter=cites:{root_id}&per-page={limit}&sort=cited_by_count:desc&select={OPENALEX_LIST_SELECT}",
         base = base,
         limit = options.limit
     );
     let text = http
-        .fetch_text(&url)
+        .fetch_engine_text(&url)
         .await
         .map_err(|e| AppError::FetchError(format!("citations request failed: {e}")))?;
     let resp: OpenAlexWorksResponse = serde_json::from_str(&text)
@@ -1375,10 +1388,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_openalex_select_covers_parser_fields() {
+        // Root select must include referenced_works (read from the root
+        // payload by fetch_references); list select must include every
+        // other field parse_work reads.
+        for field in [
+            "id",
+            "doi",
+            "display_name",
+            "title",
+            "publication_year",
+            "cited_by_count",
+            "authorships",
+            "primary_location",
+            "referenced_works",
+        ] {
+            assert!(
+                OPENALEX_ROOT_SELECT.split(',').any(|f| f == field),
+                "root select missing {field}"
+            );
+        }
+        for field in OPENALEX_LIST_SELECT.split(',') {
+            assert!(
+                OPENALEX_ROOT_SELECT.split(',').any(|f| f == field),
+                "list select field {field} not in root select"
+            );
+        }
+        let url = build_work_url("https://api.openalex.org", "W1").expect("url builds");
+        assert!(
+            url.contains(&format!("select={OPENALEX_ROOT_SELECT}")),
+            "url: {url}"
+        );
+    }
+
     #[tokio::test]
     async fn test_openalex_success_unchanged_no_fallback() {
-        let openalex = spawn_loopback(|path| {
-            if path == "/works/W9000000001" {
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_for_handler = std::sync::Arc::clone(&seen_paths);
+        let openalex = spawn_loopback(move |path| {
+            seen_for_handler
+                .lock()
+                .expect("paths lock")
+                .push(path.to_string());
+            if path.starts_with("/works/W9000000001?select=") {
                 let body = serde_json::json!({
                     "id": "W9000000001",
                     "doi": "https://doi.org/10.5555/openalex.study.9",
@@ -1438,7 +1491,7 @@ mod tests {
     #[tokio::test]
     async fn test_semantic_scholar_fallback_fills_empty_openalex_sides() {
         let openalex = spawn_loopback(|path| {
-            if path == "/works/W9000000001" {
+            if path.starts_with("/works/W9000000001?select=") {
                 let body = serde_json::json!({
                     "id": "W9000000001",
                     "doi": "https://doi.org/10.5555/crossref.study.1",
@@ -1501,7 +1554,7 @@ mod tests {
     #[tokio::test]
     async fn test_semantic_scholar_still_empty_keeps_openalex_warning() {
         let openalex = spawn_loopback(|path| {
-            if path == "/works/W9000000001" {
+            if path.starts_with("/works/W9000000001?select=") {
                 let body = serde_json::json!({
                     "id": "W9000000001",
                     "display_name": "OpenAlex Root",

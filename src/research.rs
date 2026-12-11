@@ -260,8 +260,8 @@ mod tests {
             format!("https://fake.test/?q={query}")
         }
 
-        fn parse(&self, _html: &str) -> Vec<SearchResult> {
-            self.results.clone()
+        fn parse(&self, _html: &str) -> Result<Vec<SearchResult>, AppError> {
+            Ok(self.results.clone())
         }
 
         fn search<'a>(

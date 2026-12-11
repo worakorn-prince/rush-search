@@ -951,8 +951,8 @@ mod tests {
             format!("https://fake.test/?q={query}")
         }
 
-        fn parse(&self, _html: &str) -> Vec<SearchResult> {
-            Vec::new()
+        fn parse(&self, _html: &str) -> Result<Vec<SearchResult>, AppError> {
+            Ok(Vec::new())
         }
 
         fn search<'a>(
@@ -1001,6 +1001,59 @@ mod tests {
                     active.fetch_sub(1, Ordering::SeqCst);
                 }
                 result
+            })
+        }
+    }
+
+    /// Fake engine whose `search` runs a real `parse` over a truncated JSON
+    /// payload and propagates the failure with `?`, exactly like a real
+    /// engine (TASK-061): the aggregator must record it as a failure, not
+    /// as a successful empty result.
+    struct ParseFailEngine;
+
+    impl Engine for ParseFailEngine {
+        fn name(&self) -> &str {
+            "parsefail"
+        }
+
+        fn categories(&self) -> Vec<SearchCategory> {
+            vec![SearchCategory::Web]
+        }
+
+        fn description(&self) -> &str {
+            "offline fake engine whose parse always fails"
+        }
+
+        fn build_url(
+            &self,
+            query: &str,
+            _max_results: usize,
+            _filters: Option<&SearchFilters>,
+        ) -> String {
+            format!("https://fake.test/?q={query}")
+        }
+
+        fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+            serde_json::from_str::<serde_json::Value>(payload).map_err(|e| {
+                AppError::EngineError {
+                    engine: self.name().to_string(),
+                    message: format!("invalid JSON: {e}"),
+                }
+            })?;
+            Ok(Vec::new())
+        }
+
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _max_results: usize,
+            _filters: Option<&'a SearchFilters>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
+            Box::pin(async move {
+                // Truncated mid-array: `parse` must Err and `?` must carry
+                // it out of `search` instead of returning Ok(empty).
+                let results = self.parse("{\"results\":[")?;
+                Ok(results)
             })
         }
     }
@@ -1681,6 +1734,51 @@ mod tests {
             .expect("bad breaker snapshot");
         assert_eq!(bad_snap.1, CircuitState::Closed);
         assert_eq!(bad_snap.2, 1, "one failure must reach the circuit breaker");
+    }
+
+    #[tokio::test]
+    async fn test_search_parse_failure_recorded_in_stats_and_circuit_breaker() {
+        // TASK-061 mandatory: an engine whose parse fails (malformed JSON
+        // propagated out of search via `?`) is recorded as a failure in
+        // stats and counted by its circuit breaker — never a silent
+        // successful-empty.
+        let registry = make_registry_with_engines(vec![
+            Arc::new(FakeEngine::new("good", 2)),
+            Arc::new(ParseFailEngine),
+        ]);
+        let stats = Arc::new(EngineStats::new());
+        let agg = Aggregator::new_with_engine_stats(
+            registry,
+            Arc::new(TokenBucket::new(1000)),
+            &test_health(),
+            AggregatorOptions::default(),
+            Arc::clone(&stats),
+        );
+
+        let results = agg.search("test query").await.unwrap();
+        assert!(!results.is_empty(), "partial success must return results");
+        assert!(results.iter().all(|r| r.engine == "good"));
+
+        assert_eq!(stats.get("good").expect("good recorded").successes, 1);
+        let failed = stats.get("parsefail").expect("parsefail recorded");
+        assert_eq!(failed.failures, 1);
+        assert_eq!(failed.successes, 0);
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("invalid JSON")),
+            "parsefail last_error: {:?}",
+            failed.last_error
+        );
+
+        let snapshots = agg.circuit_snapshots();
+        let snap = snapshots
+            .iter()
+            .find(|(name, _, _)| name == "parsefail")
+            .expect("parsefail breaker snapshot");
+        assert_eq!(snap.1, CircuitState::Closed);
+        assert_eq!(snap.2, 1, "parse failure must reach the circuit breaker");
     }
 
     #[tokio::test]

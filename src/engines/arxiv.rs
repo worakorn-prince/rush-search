@@ -4,7 +4,7 @@
 //! sufficient (no dedicated XML dependency in the tree).
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, Utc};
@@ -81,8 +81,22 @@ impl Engine for ArxivEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a recognisable Atom feed with no usable
+        // entries. An empty payload or a document with no <feed> element
+        // (plain text, an HTML error page, changed structure) is Err.
+        // Per-entry missing id/title stays a local skip, as before.
+        if payload.trim().is_empty() {
+            return Err(engine_parse_error(self.name(), "empty response body"));
+        }
         let document = Html::parse_document(payload);
+        let feed_selector = Selector::parse("feed").expect("valid selector");
+        if document.select(&feed_selector).next().is_none() {
+            return Err(engine_parse_error(
+                self.name(),
+                "no Atom feed element in response",
+            ));
+        }
         let entry_selector = Selector::parse("entry").expect("valid selector");
         let title_selector = Selector::parse("title").expect("valid selector");
         let summary_selector = Selector::parse("summary").expect("valid selector");
@@ -114,7 +128,7 @@ impl Engine for ArxivEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -125,8 +139,8 @@ impl Engine for ArxivEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -156,7 +170,9 @@ mod tests {
     fn test_parse_arxiv_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/arxiv/query.xml");
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert!(
             results.len() >= 3,
@@ -193,17 +209,32 @@ mod tests {
     #[test]
     fn test_parse_arxiv_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
+        // A well-formed feed with no entries is Ok(empty); an empty body
+        // or a document without a <feed> element is Err.
         assert!(
             engine
                 .parse("<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed></feed>")
+                .expect("valid empty feed parses")
                 .is_empty()
         );
         assert!(
             engine
                 .parse("<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>empty</title></feed>")
+                .expect("valid empty feed parses")
                 .is_empty()
         );
+        for payload in [
+            "",
+            "   ",
+            "not xml at all",
+            "<html><body>blocked</body></html>",
+        ] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "arxiv"),
+                "payload {payload:?} must name the arxiv engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -220,16 +251,26 @@ mod tests {
     #[test]
     fn test_parse_arxiv_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("<feed><entry><title>Broken").is_empty());
+        // Truncated entry inside a feed: the entry lacks an id and is
+        // skipped per-item; the feed itself is still readable.
+        assert!(
+            engine
+                .parse("<feed><entry><title>Broken")
+                .expect("feed element present parses")
+                .is_empty()
+        );
+        // No feed element at all is not an arXiv response.
         assert!(
             engine
                 .parse("<entry><id>http://arxiv.org/abs/1234</id></entry>")
-                .is_empty()
+                .is_err()
         );
 
-        let partial = engine.parse(
-            "<feed><entry><id>http://arxiv.org/abs/1234.5678</id><title>Recovered</title></entry></feed>",
-        );
+        let partial = engine
+            .parse(
+                "<feed><entry><id>http://arxiv.org/abs/1234.5678</id><title>Recovered</title></entry></feed>",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert!(partial.iter().all(|r| !r.title.is_empty()));
         assert!(partial.iter().all(|r| !r.url.is_empty()));

@@ -211,6 +211,16 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build the `Err` a parser returns when a payload cannot be read as its
+/// engine's response (TASK-061): names the engine plus a short cause so the
+/// aggregator records a per-engine failure instead of a silent empty success.
+pub(crate) fn engine_parse_error(engine: &str, message: impl Into<String>) -> AppError {
+    AppError::EngineError {
+        engine: engine.to_string(),
+        message: message.into(),
+    }
+}
+
 /// Behaviour shared by all search engines.
 ///
 /// Implementations live in `src/engines/` (TASK-004 adds the concrete ones).
@@ -236,7 +246,12 @@ pub trait Engine: Send + Sync {
     -> String;
 
     /// Parse an HTML (or JSON/JSON-LD) response body into results.
-    fn parse(&self, html: &str) -> Vec<SearchResult>;
+    ///
+    /// `Err` means the payload could not be read as this engine's response
+    /// at all (malformed JSON/XML, missing main structure, CAPTCHA/blocked
+    /// page); `Ok(empty)` means a well-formed response with no results.
+    /// Per-item missing fields stay local fallbacks, not `Err`.
+    fn parse(&self, html: &str) -> Result<Vec<SearchResult>, AppError>;
 
     /// Run the full search: build URL, fetch, parse.
     fn search<'a>(

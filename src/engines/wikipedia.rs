@@ -2,7 +2,7 @@
 //! Uses the MediaWiki action API (`list=search`) at en.wikipedia.org.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, Utc};
@@ -79,17 +79,19 @@ impl Engine for WikipediaEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `query.search` array with no
+        // entries; malformed JSON or a missing/non-array `query.search`
+        // (including MediaWiki error envelopes) is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
             .get("query")
             .and_then(|query| query.get("search"))
             .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
+            .ok_or_else(|| {
+                engine_parse_error(self.name(), "missing query.search array in response")
+            })?;
 
         let mut results = Vec::new();
         for item in items {
@@ -122,7 +124,7 @@ impl Engine for WikipediaEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -133,8 +135,8 @@ impl Engine for WikipediaEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -164,7 +166,9 @@ mod tests {
     fn test_parse_wikipedia_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/wikipedia/search.json");
-        let results = engine.parse(payload);
+        let results = engine
+            .parse(payload)
+            .expect("structurally valid payload parses");
 
         assert!(
             results.len() >= 3,
@@ -201,10 +205,22 @@ mod tests {
     #[test]
     fn test_parse_wikipedia_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("{\"query\":{}}").is_empty());
-        assert!(engine.parse("{\"query\":{\"search\":[]}}").is_empty());
+        // A well-formed empty `query.search` array is Ok(empty); a missing
+        // or non-array `query.search` (including MediaWiki error
+        // envelopes) is Err.
+        assert!(
+            engine
+                .parse("{\"query\":{\"search\":[]}}")
+                .expect("valid empty search parses")
+                .is_empty()
+        );
+        for payload in ["", "{}", "{\"query\":{}}", "{\"error\":{\"code\":\"x\"}}"] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "wikipedia"),
+                "payload {payload:?} must name the wikipedia engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -223,17 +239,19 @@ mod tests {
     #[test]
     fn test_parse_wikipedia_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"query\": [").is_empty());
+        assert!(engine.parse("{\"query\": [").is_err());
         assert!(
             engine
                 .parse("{\"query\":{\"search\":\"not-an-array\"}}")
-                .is_empty()
+                .is_err()
         );
-        assert!(engine.parse("[]").is_empty());
+        assert!(engine.parse("[]").is_err());
 
-        let partial = engine.parse(
-            "{\"query\":{\"search\":[{\"title\":\"Rust\"},{\"snippet\":\"no title here\"}]}}",
-        );
+        let partial = engine
+            .parse(
+                "{\"query\":{\"search\":[{\"title\":\"Rust\"},{\"snippet\":\"no title here\"}]}}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert!(partial.iter().all(|r| !r.title.is_empty()));
         assert!(partial.iter().all(|r| !r.url.is_empty()));

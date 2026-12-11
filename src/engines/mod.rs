@@ -293,8 +293,8 @@ mod tests {
             format!("https://fake.test/?q={query}")
         }
 
-        fn parse(&self, _html: &str) -> Vec<SearchResult> {
-            Vec::new()
+        fn parse(&self, _html: &str) -> Result<Vec<SearchResult>, AppError> {
+            Ok(Vec::new())
         }
 
         fn search<'a>(

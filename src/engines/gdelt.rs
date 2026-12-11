@@ -3,7 +3,7 @@
 //! articles as JSON.
 
 use crate::categories::{SearchCategory, SearchFilters};
-use crate::engines::base::{Engine, SearchResult};
+use crate::engines::base::{Engine, SearchResult, engine_parse_error};
 use crate::error::AppError;
 use crate::httpfetch::HttpFetcher;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -87,13 +87,15 @@ impl Engine for GdeltEngine {
         )
     }
 
-    fn parse(&self, payload: &str) -> Vec<SearchResult> {
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            return Vec::new();
-        };
-        let Some(items) = value.get("articles").and_then(Value::as_array) else {
-            return Vec::new();
-        };
+    fn parse(&self, payload: &str) -> Result<Vec<SearchResult>, AppError> {
+        // Ok(empty) only for a well-formed `articles` array with no entries;
+        // malformed JSON or a missing/non-array `articles` is Err.
+        let value: Value = serde_json::from_str(payload)
+            .map_err(|e| engine_parse_error(self.name(), format!("invalid JSON: {e}")))?;
+        let items = value
+            .get("articles")
+            .and_then(Value::as_array)
+            .ok_or_else(|| engine_parse_error(self.name(), "missing articles array in response"))?;
 
         let mut results = Vec::new();
         for item in items {
@@ -113,7 +115,7 @@ impl Engine for GdeltEngine {
             });
         }
 
-        results
+        Ok(results)
     }
 
     fn search<'a>(
@@ -124,8 +126,8 @@ impl Engine for GdeltEngine {
     ) -> BoxFuture<'a, Result<Vec<SearchResult>, AppError>> {
         Box::pin(async move {
             let url = self.build_url(query, max_results, filters);
-            let response = self.fetcher.fetch_text(&url).await?;
-            let mut results = self.parse(&response);
+            let response = self.fetcher.fetch_engine_text(&url).await?;
+            let mut results = self.parse(&response)?;
             results.truncate(max_results);
             Ok(results)
         })
@@ -155,7 +157,7 @@ mod tests {
     fn test_parse_gdelt_fixture() {
         let engine = test_engine();
         let payload = include_str!("../../tests/fixtures/gdelt/articles.json");
-        let results = engine.parse(payload);
+        let results = engine.parse(payload).expect("fixture parses");
 
         assert_eq!(engine.name(), "gdelt");
         assert_eq!(engine.description(), "GDELT global news search");
@@ -212,12 +214,28 @@ mod tests {
     #[test]
     fn test_parse_gdelt_empty_response() {
         let engine = test_engine();
-        assert!(engine.parse("").is_empty());
-        assert!(engine.parse("{}").is_empty());
-        assert!(engine.parse("[]").is_empty());
-        assert!(engine.parse("{\"articles\":[]}").is_empty());
-        assert!(engine.parse("{\"articles\":null}").is_empty());
-        assert!(engine.parse("{\"articles\":\"nope\"}").is_empty());
+        // A well-formed empty `articles` array is Ok(empty); a missing or
+        // non-array `articles` (including null and wrong top-level shapes)
+        // is Err.
+        assert!(
+            engine
+                .parse("{\"articles\":[]}")
+                .expect("valid empty articles parses")
+                .is_empty()
+        );
+        for payload in [
+            "",
+            "{}",
+            "[]",
+            "{\"articles\":null}",
+            "{\"articles\":\"nope\"}",
+        ] {
+            let err = engine.parse(payload).expect_err("payload must be Err");
+            assert!(
+                matches!(&err, AppError::EngineError { engine, .. } if engine.as_str() == "gdelt"),
+                "payload {payload:?} must name the gdelt engine, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -242,18 +260,22 @@ mod tests {
     #[test]
     fn test_parse_gdelt_malformed() {
         let engine = test_engine();
-        assert!(engine.parse("{\"articles\":[").is_empty());
-        assert!(engine.parse("not json at all").is_empty());
+        assert!(engine.parse("{\"articles\":[").is_err());
+        assert!(engine.parse("not json at all").is_err());
 
-        let title_only = engine.parse("{\"articles\":[{\"title\":\"Only a title\"}]}");
+        let title_only = engine
+            .parse("{\"articles\":[{\"title\":\"Only a title\"}]}")
+            .expect("structurally valid payload parses");
         assert!(
             title_only.is_empty(),
             "items without a URL should be skipped"
         );
 
-        let partial = engine.parse(
-            "{\"articles\":[{\"title\":\"Partial\",\"url\":\"https://example.com/p\",\"seendate\":\"20240115T093000\"}]}",
-        );
+        let partial = engine
+            .parse(
+                "{\"articles\":[{\"title\":\"Partial\",\"url\":\"https://example.com/p\",\"seendate\":\"20240115T093000\"}]}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].title, "Partial");
         assert_eq!(partial[0].url, "https://example.com/p");
@@ -266,9 +288,11 @@ mod tests {
             "seendate without the trailing Z should still parse"
         );
 
-        let bad_date = engine.parse(
-            "{\"articles\":[{\"title\":\"Bad date\",\"url\":\"https://example.com/b\",\"seendate\":\"2024-01-15\"}]}",
-        );
+        let bad_date = engine
+            .parse(
+                "{\"articles\":[{\"title\":\"Bad date\",\"url\":\"https://example.com/b\",\"seendate\":\"2024-01-15\"}]}",
+            )
+            .expect("structurally valid payload parses");
         assert_eq!(bad_date.len(), 1);
         assert_eq!(bad_date[0].title, "Bad date");
         assert!(bad_date[0].published.is_none());
