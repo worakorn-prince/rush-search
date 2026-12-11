@@ -509,10 +509,16 @@ validation — with no external network access:
 - SQLite via bundled `rusqlite`, WAL journal mode, FTS5 index for page content
   kept in sync by triggers.
 - Thai text is indexed word-segmented (`content_seg`/`title_seg`, via the
-  in-module maximal-munch dictionary ported from `thai-fts`) plus a
+  in-module dynamic-programming segmenter over the built-in dictionary
+  ported from `thai-fts`: the whole run is split to maximize
+  dictionary-covered characters, then minimize tokens/unknown tokens,
+  with a bounded syllable fallback for unknown spans) plus a
   tone-stripped `loose` column; queries segment Thai chunks into ordered
   FTS5 phrases and fall back to the loose column when a strict search finds
-  nothing (see `src/cache.rs` / `src/cache_search.rs`).
+  nothing (see `src/cache.rs` / `src/cache_search.rs`). The same Thai
+  tokenizer feeds `compare`, and when the segmentation algorithm version
+  (`PRAGMA user_version`) is old, stored segments are recomputed once at
+  startup from the original content.
 - Page rows are UPSERTed (stable rowid, no FTS drift); the FTS index is
   rebuilt once at startup to heal older databases.
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the

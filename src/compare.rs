@@ -4,14 +4,16 @@
 //! pages with [`Fetcher::fetch_batch_with_limit`], while [`compare_pages`] works
 //! on already-fetched results so it can be unit-tested without HTTP.
 //!
-//! Tokenization lowercases the text, splits it on non-alphanumeric characters
-//! (Unicode combining marks are kept attached to their base letters so Thai
-//! words survive), drops tokens shorter than two characters, and then removes a
-//! small English + Thai stopword list. `words` counts the tokens *before* the
-//! stopword filter; similarity, shared and unique terms use the filtered set.
+//! Tokenization uses [`crate::thai::word_tokens`] (lowercase; Thai runs are
+//! dictionary-segmented so unspaced Thai sentences split into words, other
+//! text splits on non-alphanumeric characters), drops tokens shorter than
+//! two characters, and then removes a small English + Thai stopword list.
+//! `words` counts the tokens *before* the stopword filter; similarity,
+//! shared and unique terms use the filtered set.
 
 use crate::fetcher::{FetchedPage, Fetcher};
 use crate::formatting::{OutputFormat, estimate_tokens};
+use crate::thai::word_tokens;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 
@@ -182,26 +184,13 @@ pub struct CompareReport {
     pub unique_terms: Vec<UniqueTerms>,
 }
 
-/// True for alphanumeric characters plus Unicode combining marks.
-///
-/// Marks are kept so Thai words such as `ข้อมูล` are not split into fragments
-/// that would then be dropped by the minimum-length filter.
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric()
-        || matches!(
-            c,
-            '\u{0300}'..='\u{036F}'
-                | '\u{0E31}'
-                | '\u{0E34}'..='\u{0E3A}'
-                | '\u{0E47}'..='\u{0E4E}'
-        )
-}
-
-/// Split text into lowercase tokens of at least [`MIN_TOKEN_CHARS`] characters.
+/// Split text into lowercase tokens of at least [`MIN_TOKEN_CHARS`]
+/// characters via [`word_tokens`]: Thai runs are segmented into dictionary
+/// words (so an unspaced Thai sentence yields its constituent words) and
+/// all other text splits on non-alphanumeric characters, as before.
 fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !is_word_char(c))
-        .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+    word_tokens(text)
+        .into_iter()
         .filter(|token| token.chars().count() >= MIN_TOKEN_CHARS)
         .collect()
 }
@@ -613,16 +602,64 @@ mod tests {
     fn test_tokenizer_keeps_thai_words() {
         let tokens = tokenize("ระบบ ค้นหา ข้อมูล ภาษาไทย");
         assert!(!tokens.is_empty(), "Thai tokens must survive tokenization");
-        assert!(
-            tokens.contains(&"ภาษาไทย".to_string()),
-            "tokens: {tokens:?}"
-        );
+        // `ภาษาไทย` is now dictionary-segmented into its constituent words
+        // instead of staying one space-delimited token.
+        assert!(tokens.contains(&"ภาษา".to_string()), "tokens: {tokens:?}");
+        assert!(tokens.contains(&"ไทย".to_string()), "tokens: {tokens:?}");
         // A tone mark must not split the word.
         assert!(tokens.contains(&"ข้อมูล".to_string()), "tokens: {tokens:?}");
-        // A sentence without spaces stays one token.
+        // An unspaced Thai sentence now splits into words (previously it
+        // stayed a single whole-sentence token that could never match the
+        // same words written with spaces).
         let joined = tokenize("ระบบค้นหาข้อมูล");
-        assert_eq!(joined.len(), 1);
-        assert_eq!(joined[0].chars().count(), "ระบบค้นหาข้อมูล".chars().count());
+        assert_eq!(
+            joined,
+            vec!["ระบบ".to_string(), "ค้นหา".to_string(), "ข้อมูล".to_string()],
+            "tokens: {joined:?}"
+        );
+        assert_eq!(joined.concat(), "ระบบค้นหาข้อมูล");
+    }
+
+    #[test]
+    fn test_compare_thai_unspaced_and_spaced_versions_are_similar() {
+        let unspaced = "ระบบค้นหาข้อมูลภาษาไทยใช้งานง่ายมาก";
+        let spaced = "ระบบ ค้นหา ข้อมูล ภาษาไทย ใช้งานง่ายมาก! วันนี้";
+        let report = compare_pages(vec![
+            ok_pair("https://example.com/a", unspaced),
+            ok_pair("https://example.com/b", spaced),
+        ]);
+
+        let score = score_between(&report, 0, 1);
+        assert!(score > 0.0, "Thai pages with same content must be similar");
+        assert!(
+            report
+                .shared_terms
+                .iter()
+                .any(|term| crate::thai::has_thai(term)),
+            "shared terms must contain a real Thai word: {:?}",
+            report.shared_terms
+        );
+        assert!(
+            report.shared_terms.contains(&"ข้อมูล".to_string()),
+            "shared terms: {:?}",
+            report.shared_terms
+        );
+    }
+
+    #[test]
+    fn test_compare_identical_thai_content_scores_one() {
+        let content = "เศรษฐกิจดิจิทัลขยายตัวอย่างรวดเร็ว";
+        let report = compare_pages(vec![
+            ok_pair("https://example.com/a", content),
+            ok_pair("https://example.com/b", content),
+        ]);
+
+        assert_eq!(score_between(&report, 0, 1), 1.0);
+        assert!(
+            report.shared_terms.contains(&"เศรษฐกิจ".to_string()),
+            "shared terms: {:?}",
+            report.shared_terms
+        );
     }
 
     #[test]

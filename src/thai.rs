@@ -1,9 +1,11 @@
 //! Thai lexical utilities for word segmentation and tone-tolerant matching.
 //!
-//! The segmentation logic and the [`THAI_DEFAULT_WORDS`] dictionary are ported
-//! from `worakorn-prince/thai-fts` (`src/core/segment.ts`, MIT License) by the
-//! same author: maximal-munch matching against the built-in dictionary with a
-//! syllable heuristic fallback for unknown runs. The port stays deterministic
+//! The dictionary is ported from `worakorn-prince/thai-fts`
+//! (`src/core/segment.ts`, MIT License) by the same author. Segmentation
+//! finds the best whole-run split by dynamic programming (maximizing
+//! dictionary-covered characters, then minimizing tokens and unknown
+//! tokens) against that dictionary, with a bounded syllable heuristic for
+//! unknown spans. The port stays deterministic
 //! and dependency-free, and segmentation never drops characters.
 //!
 //! Thai text is normally written without spaces between words, so SQLite's
@@ -18,7 +20,7 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Built-in Thai dictionary words used by the maximal-munch segmenter.
+/// Built-in Thai dictionary words used by the dynamic-programming segmenter.
 ///
 /// Ported verbatim from `THAI_DEFAULT_WORDS` in `worakorn-prince/thai-fts`
 /// (`src/core/segment.ts`, MIT License), including the legal and literary
@@ -1422,6 +1424,13 @@ pub const THAI_DEFAULT_WORDS: &[&str] = &[
     "พิจารณา",
     "พินิจ",
     "ไตร่ตรอง",
+    // common words added for DP coverage (TASK-062): everyday compound
+    // components `เศรษฐกิจ`, `ดิจิทัล`/`ดิจิตอล`, `โลด`, `เต้น`
+    "เศรษฐกิจ",
+    "ดิจิทัล",
+    "ดิจิตอล",
+    "โลด",
+    "เต้น",
 ];
 
 /// Longest dictionary entry length, in characters.
@@ -1514,40 +1523,198 @@ fn push_latin_tokens(segment: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Segment one Thai run with the dictionary (longest match first), falling
-/// back to a syllable heuristic: the leading character plus every following
-/// non-consonant (vowels/marks) up to the next consonant. The result is a
-/// partition of `run` — tokens always rejoin to the input and the scan always
-/// advances.
+/// True for Thai leading vowels `เ แ โ ใ ไ` (U+0E40..U+0E44). These are
+/// written before their consonant, so such a syllable must never be split
+/// after the vowel sign alone.
+fn is_leading_vowel(c: char) -> bool {
+    matches!(c, '\u{0E40}'..='\u{0E44}')
+}
+
+/// True for consonants that can be the second member of an initial cluster
+/// (`ร`, `ล`, `ว`).
+fn is_cluster_second(c: char) -> bool {
+    matches!(c, '\u{0E23}' | '\u{0E25}' | '\u{0E27}')
+}
+
+/// Maximum length, in characters, of one unknown (non-dictionary) token.
+const MAX_UNKNOWN_CHARS: usize = 8;
+
+/// End (exclusive) of the run of trailing vowel signs and marks starting at
+/// `start`, stopping before the next consonant or the next leading vowel
+/// (which belongs to the following syllable).
+fn trailing_vowel_end(chars: &[char], start: usize) -> usize {
+    let mut end = start;
+    while end < chars.len() && !is_thai_consonant(chars[end]) && !is_leading_vowel(chars[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// Candidate end positions (exclusive) for unknown tokens starting at
+/// `start`, each a syllable-shaped span: an optional leading vowel, an
+/// initial consonant (plus an optional `ร`/`ล`/`ว` cluster member), any
+/// trailing vowel signs/marks, an optional `อ` vowel carrier and an
+/// optional single final consonant. A leading vowel followed by a
+/// consonant is therefore never offered as a one-character token, every
+/// candidate is at most [`MAX_UNKNOWN_CHARS`] characters, and at least one
+/// candidate always advances past `start`.
+fn unknown_candidate_ends(chars: &[char], start: usize) -> Vec<usize> {
+    let n = chars.len();
+    let mut cores: Vec<usize> = Vec::new();
+    if is_leading_vowel(chars[start]) {
+        if start + 1 < n && is_thai_consonant(chars[start + 1]) {
+            cores.push(trailing_vowel_end(chars, start + 2));
+            if start + 2 < n && is_cluster_second(chars[start + 2]) {
+                cores.push(trailing_vowel_end(chars, start + 3));
+            }
+        } else {
+            cores.push(trailing_vowel_end(chars, start + 1));
+        }
+    } else if is_thai_consonant(chars[start]) {
+        cores.push(trailing_vowel_end(chars, start + 1));
+        if start + 1 < n && is_cluster_second(chars[start + 1]) {
+            cores.push(trailing_vowel_end(chars, start + 2));
+        }
+    } else {
+        cores.push(trailing_vowel_end(chars, start + 1));
+    }
+
+    let mut raw: Vec<usize> = Vec::new();
+    for core in cores {
+        raw.push(core);
+        let mut end = core;
+        if end < n && chars[end] == '\u{0E0D}' {
+            end = trailing_vowel_end(chars, end + 1);
+            raw.push(end);
+        }
+        if end < n && is_thai_consonant(chars[end]) {
+            raw.push(end + 1);
+        }
+    }
+
+    let mut ends: Vec<usize> = Vec::new();
+    for end in raw {
+        if end <= start || end > n || end - start > MAX_UNKNOWN_CHARS {
+            continue;
+        }
+        if end - start == 1
+            && is_leading_vowel(chars[start])
+            && start + 1 < n
+            && is_thai_consonant(chars[start + 1])
+        {
+            continue;
+        }
+        if !ends.contains(&end) {
+            ends.push(end);
+        }
+    }
+    if ends.is_empty() {
+        let mut end = (start + MAX_UNKNOWN_CHARS).min(n);
+        if is_leading_vowel(chars[start]) && start + 1 < n && is_thai_consonant(chars[start + 1]) {
+            end = end.max((start + 2).min(n));
+        }
+        ends.push(end.max(start + 1));
+    }
+    ends
+}
+
+/// Best suffix score known for one position in [`dict_segment`].
+#[derive(Clone, Copy)]
+struct DpBest {
+    /// Characters covered by dictionary tokens in the suffix.
+    covered: usize,
+    /// Total tokens in the suffix.
+    tokens: usize,
+    /// Non-dictionary tokens in the suffix.
+    unknown_tokens: usize,
+    /// Start of the next token (end of the token chosen at this position).
+    next: usize,
+}
+
+/// Segment one Thai run by global optimization: a backward dynamic program
+/// chooses, for the whole run, the split that (1) maximizes the number of
+/// characters covered by dictionary matches, then (2) minimizes the total
+/// token count, then (3) minimizes the number of unknown tokens. Remaining
+/// ties are broken deterministically by preferring the longer first token
+/// at each position. Unknown spans use the bounded syllable candidates of
+/// [`unknown_candidate_ends`]. The result is a partition of `run` — tokens
+/// always rejoin to the input — and every step advances, so the scan always
+/// terminates. Only a bounded number of candidates is examined per
+/// position (dictionary words up to [`DICT_MAX_CHARS`] plus a few unknown
+/// spans), keeping the cost roughly linear in the run length.
 fn dict_segment(run: &str) -> Vec<String> {
     let chars: Vec<char> = run.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let mut offsets: Vec<usize> = run.char_indices().map(|(index, _)| index).collect();
     offsets.push(run.len());
     let dict = dictionary();
 
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let max_len = DICT_MAX_CHARS.min(chars.len() - i);
-        let mut matched_len: Option<usize> = None;
-        for len in (1..=max_len).rev() {
-            let candidate = &run[offsets[i]..offsets[i + len]];
-            if dict.contains(candidate) {
-                matched_len = Some(len);
-                break;
+    let mut best: Vec<Option<DpBest>> = vec![None; n + 1];
+    best[n] = Some(DpBest {
+        covered: 0,
+        tokens: 0,
+        unknown_tokens: 0,
+        next: n,
+    });
+
+    for i in (0..n).rev() {
+        let mut current: Option<DpBest> = None;
+        let consider = |len: usize, is_dict: bool, current: &mut Option<DpBest>| {
+            let suffix = best[i + len].expect("suffix already scored");
+            let candidate = DpBest {
+                covered: suffix.covered + if is_dict { len } else { 0 },
+                tokens: suffix.tokens + 1,
+                unknown_tokens: suffix.unknown_tokens + if is_dict { 0 } else { 1 },
+                next: i + len,
+            };
+            let replace = match current {
+                None => true,
+                Some(cur) => {
+                    if candidate.covered != cur.covered {
+                        candidate.covered > cur.covered
+                    } else if candidate.tokens != cur.tokens {
+                        candidate.tokens < cur.tokens
+                    } else if candidate.unknown_tokens != cur.unknown_tokens {
+                        candidate.unknown_tokens < cur.unknown_tokens
+                    } else {
+                        len > cur.next - i
+                    }
+                }
+            };
+            if replace {
+                *current = Some(candidate);
+            }
+        };
+
+        let max_len = DICT_MAX_CHARS.min(n - i);
+        for len in 1..=max_len {
+            if len == 1
+                && is_leading_vowel(chars[i])
+                && i + 1 < n
+                && is_thai_consonant(chars[i + 1])
+            {
+                continue;
+            }
+            if dict.contains(&run[offsets[i]..offsets[i + len]]) {
+                consider(len, true, &mut current);
             }
         }
-        if let Some(len) = matched_len {
-            out.push(run[offsets[i]..offsets[i + len]].to_string());
-            i += len;
-            continue;
+        for end in unknown_candidate_ends(&chars, i) {
+            consider(end - i, false, &mut current);
         }
-        let mut end = i + 1;
-        while end < chars.len() && !is_thai_consonant(chars[end]) {
-            end += 1;
-        }
-        out.push(run[offsets[i]..offsets[end]].to_string());
-        i = end;
+
+        best[i] = current;
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let step = best[i].expect("every position has a candidate");
+        out.push(run[offsets[i]..offsets[step.next]].to_string());
+        i = step.next;
     }
     out
 }
@@ -1760,6 +1927,76 @@ mod tests {
             "rust  programming   language"
         );
         assert_eq!(segment_for_index(""), "");
+    }
+
+    #[test]
+    fn test_word_tokens_dp_review_examples() {
+        let tokens = word_tokens("เศรษฐกิจดิจิทัล");
+        assert_eq!(tokens.concat(), "เศรษฐกิจดิจิทัล");
+        assert!(
+            tokens.iter().all(|token| token.chars().count() > 1),
+            "must not shatter into single characters: {tokens:?}"
+        );
+        assert_eq!(
+            tokens,
+            vec!["เศรษฐกิจ".to_string(), "ดิจิทัล".to_string()],
+            "tokens: {tokens:?}"
+        );
+
+        let tokens = word_tokens("โลดเต้น");
+        assert_eq!(tokens.concat(), "โลดเต้น");
+        assert_ne!(
+            tokens,
+            vec![
+                "โ".to_string(),
+                "ลด".to_string(),
+                "เ".to_string(),
+                "ต้น".to_string()
+            ]
+        );
+        assert_eq!(tokens, vec!["โลด".to_string(), "เต้น".to_string()]);
+    }
+
+    #[test]
+    fn test_word_tokens_partition_and_no_leading_vowel_singleton() {
+        for input in [
+            "เศรษฐกิจดิจิทัล",
+            "โลดเต้น",
+            "กขคงจฉ",
+            "ต๊อบแก๊บ",
+            "ระบบค้นหาข้อมูลภาษาไทย",
+            "ติดตั้งโปรแกรม",
+            "เกมเกอร์",
+            "เปรี้ยงปร้าง",
+            "เกรท",
+            "เตร็ดเตร่",
+        ] {
+            let tokens = word_tokens(input);
+            assert_eq!(tokens.concat(), input, "input: {input}, tokens: {tokens:?}");
+            for (index, token) in tokens.iter().enumerate() {
+                let mut token_chars = token.chars();
+                let only = match token_chars.next() {
+                    Some(ch) if token_chars.next().is_none() => Some(ch),
+                    _ => None,
+                };
+                if let Some(ch) = only {
+                    if is_leading_vowel(ch) {
+                        if let Some(next) = tokens.get(index + 1) {
+                            let next_first = next.chars().next().unwrap();
+                            assert!(
+                                !is_thai_consonant(next_first),
+                                "leading-vowel singleton {token:?} before consonant in {input:?}: {tokens:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                segment_for_index(&segment_for_index(input)),
+                segment_for_index(input),
+                "segment_for_index must stay idempotent for {input:?}"
+            );
+        }
     }
 
     #[test]

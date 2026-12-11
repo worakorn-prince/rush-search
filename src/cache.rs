@@ -15,6 +15,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Current Thai segmentation algorithm version, stored in
+/// `PRAGMA user_version`. Version 0 is every database created before this
+/// marker existed (the old greedy segmenter); version 1 is the
+/// dynamic-programming segmenter. `user_version` is used rather than a
+/// meta table because this application is the sole writer of the database
+/// file and needs exactly one integer marker, which SQLite stores in the
+/// database header with no extra table to create or migrate.
+const SEGMENT_VERSION: i64 = 1;
+
 /// Cached page entry.
 #[derive(Debug, Clone)]
 pub struct CachedPage {
@@ -222,20 +231,39 @@ impl Cache {
         Ok(())
     }
 
+    /// Read the stored segmentation version (`PRAGMA user_version`, 0 for
+    /// databases created before the marker existed).
+    fn segment_version(conn: &Connection) -> Result<i64, AppError> {
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| AppError::ConfigError(format!("failed to read user_version: {e}")))
+    }
+
+    /// Store the segmentation version (`PRAGMA user_version`).
+    fn set_segment_version(conn: &Connection, version: i64) -> Result<(), AppError> {
+        conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+            .map_err(|e| AppError::ConfigError(format!("failed to set user_version: {e}")))
+    }
+
     /// Fill the segmented/loose columns for rows written before they existed
-    /// (or by direct SQL writes that bypassed `put_page`). Runs before the
-    /// FTS triggers are recreated, so these updates do not fire them; the
-    /// rebuild heal step in `init_schema` re-indexes from the filled columns.
-    fn backfill_segmented_columns(conn: &Connection) -> Result<(), AppError> {
+    /// (or by direct SQL writes that bypassed `put_page`). When
+    /// `reindex_all` is set (stored segment version older than
+    /// [`SEGMENT_VERSION`]), every row is recomputed from its original
+    /// `content`/`title` instead, replacing values produced by the old
+    /// segmentation algorithm; the original columns are never touched.
+    /// Runs before the FTS triggers are recreated, so these updates do not
+    /// fire them; the rebuild heal step in `init_schema` re-indexes from
+    /// the filled columns.
+    fn backfill_segmented_columns(conn: &Connection, reindex_all: bool) -> Result<(), AppError> {
+        let select_sql = if reindex_all {
+            "SELECT rowid, content, title FROM pages"
+        } else {
+            "SELECT rowid, content, title FROM pages
+             WHERE content_seg IS NULL OR title_seg IS NULL OR loose IS NULL"
+        };
         let pending: Vec<(i64, String, Option<String>)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT rowid, content, title FROM pages
-                     WHERE content_seg IS NULL OR title_seg IS NULL OR loose IS NULL",
-                )
-                .map_err(|e| {
-                    AppError::ConfigError(format!("failed to prepare backfill query: {e}"))
-                })?;
+            let mut stmt = conn.prepare(select_sql).map_err(|e| {
+                AppError::ConfigError(format!("failed to prepare backfill query: {e}"))
+            })?;
             let rows = stmt
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .map_err(|e| AppError::ConfigError(format!("failed to run backfill query: {e}")))?;
@@ -263,6 +291,15 @@ impl Cache {
 
     /// Initialize database schema.
     fn init_schema(conn: &Connection) -> Result<(), AppError> {
+        // Segment version gate: databases predating the marker are version
+        // 0 (old greedy segmenter) and must have every `content_seg` /
+        // `title_seg` / `loose` value recomputed once, below, before the
+        // triggers are recreated and the FTS index is rebuilt. Databases
+        // already at [`SEGMENT_VERSION`] keep their stored values (only
+        // NULL rows from direct SQL writes are still backfilled).
+        let stored_segment_version = Self::segment_version(conn)?;
+        let needs_reindex = stored_segment_version < SEGMENT_VERSION;
+
         // Pages table: stores fetched page content. The original content is
         // kept verbatim; `content_seg`/`title_seg` hold the Thai-segmented
         // text actually indexed by FTS and `loose` its tone-tolerant form.
@@ -336,8 +373,9 @@ impl Cache {
         .map_err(|e| AppError::ConfigError(format!("failed to create pages_fts table: {e}")))?;
 
         // Fill segmented/loose values for rows from older databases while no
-        // triggers exist, then recreate the sync triggers.
-        Self::backfill_segmented_columns(conn)?;
+        // triggers exist (every row when the segment version is older), then
+        // recreate the sync triggers.
+        Self::backfill_segmented_columns(conn, needs_reindex)?;
 
         // Triggers to keep FTS5 in sync with the segmented pages columns
         conn.execute(
@@ -407,6 +445,16 @@ impl Cache {
         // entries) are consistent again. `rebuild` is a no-op on an empty table.
         conn.execute("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')", [])
             .map_err(|e| AppError::ConfigError(format!("failed to rebuild FTS index: {e}")))?;
+
+        // Only now that the recompute (if any), trigger recreation and FTS
+        // rebuild all succeeded is the database marked with the current
+        // segment version; a failure above leaves the old version in place
+        // so the next open retries the reindex. New databases (version 0,
+        // no rows) are marked here as well. A newer stored version (opened
+        // by an older binary) is left untouched.
+        if stored_segment_version < SEGMENT_VERSION {
+            Self::set_segment_version(conn, SEGMENT_VERSION)?;
+        }
 
         Ok(())
     }
@@ -1461,6 +1509,121 @@ mod tests {
             assert_eq!(cache.search_pages_fts("legacy", 10).unwrap().len(), 1);
             let stats = cache.stats().unwrap();
             assert_eq!(stats.page_count, 2);
+        }
+    }
+
+    #[test]
+    fn test_cache_reindexes_stale_segments_on_old_segment_version() {
+        let (config, _temp) = test_config();
+        let db_path = config.cache.cache_dir.join("cache.db");
+        let url = "https://example.com/stale-thai";
+        let content = "เศรษฐกิจดิจิทัลขยายตัว";
+        let title = "ข่าวเศรษฐกิจดิจิทัล";
+
+        // Create a current-version database with one Thai page, then
+        // simulate a pre-versioning database: segment version 0 and the
+        // stale values the old greedy segmenter produced for this text.
+        {
+            let cache = Cache::new(&config).unwrap();
+            cache
+                .put_page(&FetchedPage {
+                    url: url.to_string(),
+                    content: content.to_string(),
+                    content_type: "text/html".to_string(),
+                    title: Some(title.to_string()),
+                    metadata: std::collections::HashMap::new(),
+                    hash: String::new(),
+                })
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            conn.execute(
+                "UPDATE pages SET content_seg = ?1, title_seg = ?2, loose = ?3 WHERE url = ?4",
+                params!["เ ศ ร ษ ฐ กิ จ ดิ จิ ทั ล", "สเตล", "สเตล", url],
+            )
+            .unwrap();
+        }
+
+        // Reopening with an old segment version recomputes every segmented
+        // column from the untouched originals, before triggers/rebuild.
+        {
+            let cache = Cache::new(&config).unwrap();
+
+            let page = cache.get_page(url).unwrap().expect("page must survive");
+            assert_eq!(page.content, content, "original content must be untouched");
+            assert_eq!(page.title.as_deref(), Some(title));
+
+            let conn = cache.lock_conn();
+            let (content_seg, title_seg, loose): (String, String, String) = conn
+                .query_row(
+                    "SELECT content_seg, title_seg, loose FROM pages WHERE url = ?1",
+                    params![url],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                content_seg,
+                crate::thai::segment_for_index(content).to_lowercase(),
+                "content_seg must be recomputed with the new segmenter"
+            );
+            assert!(
+                content_seg.contains("เศรษฐกิจ ดิจิทัล"),
+                "content_seg: {content_seg:?}"
+            );
+            assert_eq!(
+                title_seg,
+                crate::thai::segment_for_index(title).to_lowercase()
+            );
+            assert_eq!(
+                loose,
+                crate::thai::segment_for_index(&crate::thai::loose_form(content))
+            );
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SEGMENT_VERSION);
+            drop(conn);
+
+            let hits = cache.search_pages_fts("เศรษฐกิจดิจิทัล", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].content, content);
+            assert_eq!(cache.search_pages_fts("ดิจิทัล", 10).unwrap().len(), 1);
+        }
+
+        // A database already at the current version is not recomputed on
+        // the next open: a marker appended to the stored (correct) segment
+        // value survives, and the page stays searchable.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE pages SET content_seg = content_seg || ' sentinelmarker' WHERE url = ?1",
+                params![url],
+            )
+            .unwrap();
+        }
+        {
+            let cache = Cache::new(&config).unwrap();
+            let conn = cache.lock_conn();
+            let content_seg: String = conn
+                .query_row(
+                    "SELECT content_seg FROM pages WHERE url = ?1",
+                    params![url],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                content_seg.contains("sentinelmarker"),
+                "current-version rows must not be recomputed: {content_seg:?}"
+            );
+            assert!(content_seg.contains("เศรษฐกิจ ดิจิทัล"));
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SEGMENT_VERSION);
+            drop(conn);
+            assert_eq!(cache.search_pages_fts("เศรษฐกิจดิจิทัล", 10).unwrap().len(), 1);
         }
     }
 

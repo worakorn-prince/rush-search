@@ -207,11 +207,31 @@ In pipeline terms:
   reader sets `PRAGMA busy_timeout` to 5000 ms and runs in WAL mode, so
   reads can proceed in parallel instead of queueing behind the writer.
 - Thai text is indexed word-segmented: `content_seg`/`title_seg` columns
-  hold the output of the in-module maximal-munch segmenter (dictionary
-  ported from `thai-fts`, `src/thai.rs`), and a `loose` column holds the
-  tone-stripped form. Queries segment Thai chunks into ordered FTS5
-  phrases and fall back to the loose column when a strict search finds
-  nothing (`src/cache.rs`, `src/cache_search.rs`).
+  hold the output of the in-module segmenter (`src/thai.rs`), and a
+  `loose` column holds the tone-stripped form. The segmenter is a
+  whole-run dynamic program, not greedy longest-match: it maximizes the
+  characters covered by dictionary matches, then minimizes the token
+  count, then the number of unknown tokens, breaking remaining ties by
+  preferring the longer first token. Unknown spans use bounded
+  syllable-shaped candidates (at most 8 characters; a leading vowel
+  `เ แ โ ใ ไ` is never a token on its own when a consonant follows in the
+  same run). The built-in dictionary (`THAI_DEFAULT_WORDS`, ported from
+  `thai-fts` plus a few later common-word additions) currently holds
+  1373 entries. Queries segment Thai chunks into ordered FTS5 phrases
+  and fall back to the loose column when a strict search finds nothing
+  (`src/cache.rs`, `src/cache_search.rs`).
+- Segmentation changes reindex the cache once: the segment algorithm
+  version is stored in `PRAGMA user_version` (currently `1`; `0` means a
+  database created before versioning, i.e. segmented by the old greedy
+  algorithm — `user_version` is used because this app is the sole writer
+  and needs exactly one header-stored integer, no meta table). At
+  startup, a stored version older than the current one recomputes
+  `content_seg`/`title_seg`/`loose` for every row from the original
+  `content`/`title` columns (never modified) before the FTS triggers are
+  recreated and the index is rebuilt, and only then is the version
+  stamped current — new databases are stamped at creation, and
+  current-version databases are not recomputed on later opens (only
+  still-NULL rows from direct SQL writes are backfilled).
 - Page rows are UPSERTed (stable rowid, no FTS drift); the FTS index is
   rebuilt once at startup to heal older databases.
 - Entries expire by TTL (`cache_ttl_seconds`, default 24 h / `86400` s) and the
@@ -372,9 +392,16 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   the child is killed and reaped before the usual error is returned, so a
   hung OCR tool cannot hang `read_doc`.
 - **Thai cache search is word-segmented**: contiguous Thai text is segmented
-  into words at index time (in-module dictionary ported from `thai-fts`) and
-  queries are matched as ordered phrases; if a strict search finds nothing, a
-  tone-insensitive loose form is tried as a fallback.
+  into words at index time by the dynamic-programming segmenter in
+  `src/thai.rs` (globally optimal split of the whole run against the
+  1373-word built-in dictionary, with a bounded syllable fallback for
+  unknown spans, so words outside the dictionary may still segment
+  imperfectly) and queries are matched as ordered phrases; if a strict
+  search finds nothing, a tone-insensitive loose form is tried as a
+  fallback. The same Thai `word_tokens` tokenizer feeds `compare`
+  (`src/compare.rs`), so unspaced Thai sentences are compared by their
+  constituent words rather than as one whole-sentence token (the
+  minimum-length and stopword filters there are unchanged).
 - **Downloads stream to a `.part` file and can resume**: `download` fetches
   files that pass the SSRF guard and streams them to a temporary `.part`
   file in the configured download directory (aborting past the size cap),
