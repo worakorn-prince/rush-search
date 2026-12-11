@@ -256,7 +256,26 @@ See [Configuration](configuration.md) for `RUSH_SEARCH_ADMIN_ENABLED`,
   content as untrusted evidence (never instructions to follow), and a
   timed-out CLI process is killed rather than left running.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
-  from PDF/DOCX files; scanned PDFs without a text layer are OCR'd only when
+  from PDF/DOCX files. PDF text decoding is font-aware: the current font is
+  tracked per page (`Tf`, with Resources inherited through the page tree and
+  reference/inline font dictionaries resolved), and each show-string is
+  decoded through its font — first the `ToUnicode` CMap when present
+  (`bfchar`/`bfrange` in both scalar and array destination forms, UTF-16BE
+  destinations including surrogate pairs, 1- or 2-byte codes from
+  `codespacerange` or inferred from font type), then CID-as-Unicode for
+  Type0 `Identity-H`/`Identity-V` fonts without one, then the built-in
+  `WinAnsiEncoding`/`MacRomanEncoding`/`StandardEncoding` tables with
+  `Encoding`/`Differences` overrides for simple fonts (glyph names
+  `/uniXXXX` repeated in groups of four hex digits, `/uXXXXXX`, single
+  characters, common AGL names, and letter+accent-suffix names such as
+  `/eacute`). Unmappable codes are dropped, control characters (except
+  tab/newline) are never emitted, and a document whose mapped text is empty
+  returns the usual "no extractable text" error so the OCR fallback below
+  applies. Not supported: embedded-font `cmap` tables (fonts without
+  `ToUnicode` cannot be decoded from their font programs), predefined CJK
+  CMaps other than the Identity forms above, `PDFDocEncoding`, glyph names
+  outside the listed forms, and vertical-writing text ordering. Scanned
+  PDFs without a text layer are OCR'd only when
   the external `pdftoppm` and `tesseract` tools are installed, and then
   only the first 3 pages (`OCR_MAX_PAGES` in `src/documents.rs`). Without
   them, such PDFs return the usual "no extractable text" error. The
