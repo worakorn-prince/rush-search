@@ -157,6 +157,25 @@ In pipeline terms:
   qualifier are unchanged), and GDELT uses `sort=relevancetimesc` instead of
   date-descending order; PubMed already requested `sort=relevance`.
 
+### Quality benchmarks (offline ranking fixtures)
+
+`tests/ranking_benchmark.rs` is a deterministic, offline ranking
+benchmark. Fake engines return fixed results through a multi-engine
+registry into the real `Aggregator::search_with_options` pipeline, and the
+existing HTML/JSON fixtures under `tests/fixtures/` are parsed directly;
+no network access is involved. Each scenario labels relevance per URL
+synthetically (2 = highly relevant, 1 = partially relevant, 0 = not
+relevant) and prints precision@5, recall@5, reciprocal rank, and
+NDCG@5/@10 when run with:
+
+```powershell
+scripts\cargo.cmd test --test ranking_benchmark -- --nocapture
+```
+
+The labels are invented test data for catching ranking regressions (RRF
+fusion, dedup, decoy demotion, category pushdown, locale selection); they
+do not measure the quality of any real search engine.
+
 ## Fetch pipeline
 
 - **SSRF guard** (`src/url_safety.rs`, enforced again in `src/httpfetch.rs`):
