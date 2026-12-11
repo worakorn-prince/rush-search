@@ -30,7 +30,8 @@ or edit any line whose built-in default you want to keep.
 
 The table below covers every variable in the current `.env.example`
 template, plus the supported variables that have built-in defaults but are
-not currently present in the template (`RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`,
+not currently present in the template (`RUSH_SEARCH_CACHE_READ_CONNECTIONS`,
+`RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS`,
 `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD`,
 `RUSH_SEARCH_GITHUB_TOKEN`, `RUSH_SEARCH_BROWSER_HEADLESS`,
 `RUSH_SEARCH_BROWSER_POOL_SIZE`, `RUSH_SEARCH_BROWSER_TIMEOUT_SECONDS`,
@@ -45,13 +46,13 @@ two differ.
 | `RUSH_SEARCH_CACHE_DIR` | `.rush-cache` | SQLite cache directory. |
 | `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24 h). |
 | `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
-| `RUSH_SEARCH_CACHE_READ_CONNECTIONS` | `4` | Read-only SQLite connections on the same WAL database, selected round-robin for cache reads (clamped to `1..=16`). Writes still use the single writer connection. |
+| `RUSH_SEARCH_CACHE_READ_CONNECTIONS` | `4` | Read-only SQLite connections on the same WAL database, selected round-robin for cache reads (clamped to `1..=16`). Writes still use the single writer connection. Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. The `.env.example` template sets `duckduckgo` instead. |
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine (seconds an open circuit waits before allowing a half-open probe). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). Not currently in the `.env.example` template. |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout for every search engine and every other HTTP request the server makes. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.1` | User-Agent sent by every search engine and every other HTTP request the server makes. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.2` | User-Agent sent by every search engine and every other HTTP request the server makes. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. The `.env.example` template sets `200000` instead. |

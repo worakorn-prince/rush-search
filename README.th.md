@@ -520,11 +520,13 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_CACHE_DIR` | `.rush-cache` | SQLite cache directory. |
 | `RUSH_SEARCH_CACHE_TTL_SECONDS` | `86400` | Cache entry TTL (24 h). |
 | `RUSH_SEARCH_CACHE_MAX_SIZE_MB` | `500` | Cache size cap in MB. |
+| `RUSH_SEARCH_CACHE_READ_CONNECTIONS` | `4` | Read-only SQLite connections on the same WAL database, selected round-robin for cache reads (clamped to `1..=16`). Writes still use the single writer connection. |
 | `RUSH_SEARCH_DEFAULT_ENGINES` | `duckduckgo,bing,mojeek` | Engines used for search (comma-separated). |
 | `RUSH_SEARCH_FALLBACK_ENGINES` | `mojeek` | Rescue engines when primary results are empty. |
 | `RUSH_SEARCH_ENGINE_COOLDOWN_SECONDS` | `300` | Circuit-breaker cooldown per engine. |
+| `RUSH_SEARCH_ENGINE_FAILURE_THRESHOLD` | `3` | Consecutive failures per engine that open its circuit breaker (clamped to at least 1). |
 | `RUSH_SEARCH_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request timeout. |
-| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.1` | User-Agent for HTTP requests. |
+| `RUSH_SEARCH_USER_AGENT` | `rush-search/0.2.2` | User-Agent for HTTP requests. |
 | `RUSH_SEARCH_MAX_CONCURRENT_FETCH` | `8` | Concurrent fetch/batch limit. |
 | `RUSH_SEARCH_RATE_LIMIT_PER_MIN` | `60` | Requests per minute (per engine and global). |
 | `RUSH_SEARCH_MAX_CONTENT_CHARS` | `100000` | Default character cap for fetched content. |
@@ -532,6 +534,7 @@ unauthenticated; failures are contained per engine by the circuit breaker.
 | `RUSH_SEARCH_MAX_DOWNLOAD_BYTES` | `52428800` | Maximum bytes per `download` call (50 MiB). |
 | `RUSH_SEARCH_DOC_SANDBOX_DIR` | *(unset)* | Directory allowed for local `read_doc` file access. Local reading is disabled unless this is set. |
 | `RUSH_SEARCH_MAX_DOC_BYTES` | `20971520` | Maximum bytes per `read_doc` call (20 MiB). |
+| `RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS` | `30` | Per-command timeout for the external OCR tools (`pdftoppm`/`tesseract`) used as the `read_doc` fallback for scanned PDFs. Must be at least 1; a timed-out child process is killed. |
 | `RUSH_SEARCH_OPENALEX_BASE_URL` | `https://api.openalex.org` | Base URL for OpenAlex API requests used by `paper_graph`. |
 | `RUSH_SEARCH_ALLOW_PRIVATE_HOSTS` | `false` | Escape hatch for loopback/private hosts (tests/local dev); metadata IP literals stay blocked. |
 | `RUSH_SEARCH_KEYSTORE_PATH` | `.rush-cache/keystore.json` | Path to the JSON keystore file (`key → value` strings, hot-reloaded on change). |
@@ -620,7 +623,12 @@ See the Architecture overview above for the full design.
 - **PDF/DOCX text extraction is basic**: `read_doc` extracts the text layer
   from PDF/DOCX files; scanned PDFs without a text layer are OCR'd
   (first 3 pages) only when the external `pdftoppm` and `tesseract` tools
-  are installed, and otherwise return the usual "no extractable text" error.
+  are installed, and otherwise return the usual "no extractable text" error. The
+  synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking`, and the
+  OCR subprocesses run via `tokio::process::Command` with `kill_on_drop(true)`
+  under a per-command timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default
+  30s) — on timeout the child is killed and reaped, so a hung OCR tool cannot
+  hang `read_doc`.
 - **Thai cache search is word-segmented**: contiguous Thai text is
   segmented into words at index time and queries are matched as ordered
   phrases, with a tone-insensitive loose fallback when a strict search

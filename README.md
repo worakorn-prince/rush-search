@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml"><img src="https://github.com/worakorn-prince/rush-search/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.2.1-blue?style=flat-square" alt="Version v0.2.1">
+  <img src="https://img.shields.io/badge/version-v0.2.2-blue?style=flat-square" alt="Version v0.2.2">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform Windows, macOS, Linux">
   <img src="https://img.shields.io/badge/transport-MCP%20stdio-orange?style=flat-square" alt="Transport MCP stdio">
@@ -177,7 +177,7 @@ keystore, prewarm, agent, admin, and paper-graph notes, is in
 > - **Browser fallback is off by default and its SSRF check covers only the initial URL** — the external browser follows redirects itself, so only enable it for trusted URL sources; pass `force_browser: true` on a fetch call to render that page in the browser instead of the HTTP heuristic. (Plain HTTP fetches are stronger: every hostname is resolved, all of its IPs are validated fail-closed, and the request is pinned to a resolved IP for that hop.)
 > - **Admin page has no authentication by default** — it is loopback-only and disabled by default; do not expose it beyond loopback. Optionally set `RUSH_SEARCH_ADMIN_TOKEN`: every admin route except `GET /healthz` then requires an `Authorization: Bearer <token>` or `X-Admin-Token: <token>` header.
 > - **The `ask` agent backend needs its own credentials** — an API key for `api`, or a signed-in Claude Code/Codex CLI; with the default `off` backend, use `search` or `research`.
-> - **PDF/DOCX extraction is basic** — the embedded text layer is read first; scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed.
+> - **PDF/DOCX extraction is basic** — the embedded text layer is read first; scanned PDFs are OCR'd only when the external `pdftoppm` + `tesseract` tools are installed. Synchronous PDF/DOCX parsing runs in `tokio::task::spawn_blocking`, and the OCR subprocesses run under a per-command timeout (`RUSH_SEARCH_DOC_OCR_TIMEOUT_SECONDS`, default 30s) with the child killed on timeout, so a hung OCR tool cannot hang `read_doc`.
 > - **Thai cache search is word-segmented** — contiguous Thai text is segmented at index time and queries are matched as ordered phrases, with a tone-insensitive fallback when a query's tone marks are wrong.
 > - **Keyless engines are best-effort** — public engines may rate-limit, change markup, or show CAPTCHAs; failures are contained per engine, but result quality varies over time.
 > - **Semantic Scholar and GDELT are keyless best-effort** — both are queried without API keys and may be rate-limited or throttled by their providers; expect occasional empty results or HTTP 429s from these two engines under load.
